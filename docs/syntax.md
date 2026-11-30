@@ -23,6 +23,7 @@ APP_PORT=3000
 ```bash
 # This is a comment (full line)
 DATABASE_URL=postgresql://localhost/mydb  # Inline comment
+COLOR=#ff0000                             # '#' needs whitespace before it
 
 # Empty lines are ignored
 
@@ -53,7 +54,7 @@ TEMPLATE='Hello ${NAME}'  # ${NAME} stays literal
 ### Unquoted Values
 
 Unquoted values support most characters, but outer whitespace is trimmed and
-`#` starts an inline comment:
+`#` after whitespace starts an inline comment:
 
 ```bash
 APP_HOST=localhost
@@ -84,14 +85,30 @@ USER_CACHE=${USERPROFILE}/.cache
 **Resolution order:**
 1. Variables defined earlier in the same file
 2. System environment variables
+3. The default, when written as `${VAR:-default}`
+
+### Defaults
+
+`${VAR:-default}` uses the default when `VAR` is unset or empty. Defaults may
+contain references:
+
+```bash
+DB_HOST=${DATABASE_HOST:-localhost}
+DB_URL="postgres://${DB_HOST}:${DATABASE_PORT:-5432}/app"
+CACHE=${XDG_CACHE_HOME:-${HOME}/.cache}
+```
+
+Quote the value when the default contains ` #`. `${VAR-default}` and the other
+shell forms are not supported.
 
 **Note:** Single-quoted values don't interpolate:
 ```bash
 LITERAL='${NOT_REPLACED}'  # Stays as '${NOT_REPLACED}'
 ```
 
-An empty `${}` reference resolves to an empty string. Use `\$` inside double
-quotes when interpolation-like text must remain literal.
+An undefined or empty (`${}`) reference resolves to an empty string. A `$`
+followed by a digit, as in `$100`, is literal. Use `\$` in double-quoted or
+unquoted values to keep other dollar signs literal.
 
 ## Multi-line Values
 
@@ -210,12 +227,14 @@ DOLLAR='$100'
 # Most characters are accepted
 ENDPOINT=https://example.com/api
 
-# Quote values containing # or significant outer whitespace
-FRAGMENT="value#section"
+# '#' is literal unless whitespace comes before it
+FRAGMENT=value#section
+
+# Quote values containing " #" or significant outer whitespace
+TITLE="Issue #42"
 ```
 
-Backslashes do not escape inline comments in unquoted values. Quote the value
-when a literal `#` is required.
+Backslashes do not escape inline comments in unquoted values.
 
 ## Complete Example
 

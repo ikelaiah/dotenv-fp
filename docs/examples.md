@@ -51,7 +51,7 @@ Demonstrates:
 - `ValidateSchema()` with aggregate errors
 - Required integer and Boolean getters
 - Arrays and interpolation
-- `ToRedactedString()` without exposing the configured secret
+- `ToReport()` without exposing the configured secret
 
 This example uses its own `.env.example`; copy it to `.env` and run the binary
 from `examples/basic` as described in its README.
@@ -67,7 +67,7 @@ Demonstrates:
 - Required base configuration plus optional `.env.local` overrides
 - Loading configuration directly from a string
 - Interpolation and typed schema validation
-- Inspecting keys and loaded file paths without printing secrets
+- `ToReport()` showing which file each value came from
 
 ### 3. Environment-aware Loading
 
@@ -121,7 +121,7 @@ is continuously verified.
 - Commit `.env.example` templates, never real credentials
 - Namespace common keys such as `PORT` and `DEBUG`
 - Do not print passwords, tokens, private keys, or credential-bearing URLs
-- Use `ToRedactedString()` for diagnostic output
+- Use `ToReport()` or `ToRedactedString()` for diagnostic output
 - Use a secret manager or deployment environment variables in production
 
 For API-level details, see the [API reference](api-reference.md). For dotenv

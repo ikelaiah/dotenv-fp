@@ -20,6 +20,7 @@ Key-value pair for environment variables.
 TDotEnvPair = record
   Key: string;
   Value: string;
+  Source: string;  // File path, '(memory)' or '(runtime)'
 end;
 ```
 
@@ -230,7 +231,7 @@ Gets a required string value. Raises exception if missing.
 function GetRequired(const AKey: string): string;
 ```
 
-**Raises:** `EDotEnvMissingKey` if key doesn't exist
+**Raises:** `EDotEnvMissingKey` if the key is missing or empty
 
 #### `GetOrPrompt`
 
@@ -281,6 +282,8 @@ function GetBool(const AKey: string; const ADefault: Boolean = False): Boolean;
 **Recognized values:**
 - Truthy: `true`, `yes`, `1`, `on` (case-insensitive)
 - Falsy: `false`, `no`, `0`, `off` (case-insensitive)
+
+Any other non-empty value returns `False`, whatever the default.
 
 **Example:**
 ```pascal
@@ -353,7 +356,7 @@ the whole trimmed value as a single element.
 
 #### `Has`
 
-Checks if a key exists.
+Checks if a key is loaded (even if empty) or set in the OS environment.
 
 ```pascal
 function Has(const AKey: string): Boolean;
@@ -402,11 +405,39 @@ function ToString: string;
 
 #### `ToRedactedString`
 
-Returns debug output with common password, secret, token, credential, private
-key, and API key values replaced by `[REDACTED]`.
+Returns `KEY=value` lines with likely secrets replaced by `[REDACTED]`:
+
+- Keys containing `PASSWORD`, `PASSWD`, `PASSPHRASE`, `SECRET`, `TOKEN`,
+  `CREDENTIAL`, `PRIVATE_KEY`, `ACCESS_KEY`, `API_KEY` or `APIKEY`
+- Keys named `PASS`, or ending in `_PASS` or `_PWD`
+- Credentials inside URLs: `postgres://[REDACTED]@host/db`
+
+This is a best-effort name match; a secret under another name is shown.
 
 ```pascal
 function ToRedactedString: string;
+```
+
+#### `ToReport`
+
+Returns an aligned table of every variable, its redacted value and its source.
+Keys skipped because the OS environment already sets them appear with the
+value in use and the source `OS environment`. Values longer than 48 characters
+are shortened.
+
+```pascal
+function ToReport: string;
+```
+
+**Example:**
+```text
+KEY           VALUE                                  SOURCE
+------------  -------------------------------------  ---------------
+APP_PORT      8080                                   .env.production
+DATABASE_URL  postgres://[REDACTED]@localhost/hello  .env
+APP_DEBUG     false                                  OS environment
+
+3 variables, 2 files loaded
 ```
 
 #### `LoadedFiles`
@@ -421,7 +452,8 @@ function LoadedFiles: TStringDynArray;
 
 #### `Validate`
 
-Checks if all required keys exist.
+Checks if all required keys exist. An empty value counts as present; use
+`ValidateSchema` to reject it.
 
 ```pascal
 function Validate(const ARequiredKeys: array of string): Boolean;
@@ -518,8 +550,9 @@ function Save(const APath: string = '.env'): Boolean;
 
 #### `GenerateExample`
 
-Creates an example file that retains keys, comments, and blank-line
-organization while removing values.
+Creates an example file that keeps keys, comments and blank lines. Values,
+including multi-line ones, and lines that are not valid entries are dropped.
+Comments are copied unchanged, so keep secrets out of them.
 
 ```pascal
 function GenerateExample(const ASourcePath: string = '.env';
@@ -566,7 +599,8 @@ Simple API for quick scripts.
 
 #### `DotEnvLoad`
 
-Loads a `.env` file into global state.
+Loads a `.env` file into global state and returns a copy of it. Loading into
+the copy does not change the global state.
 
 ```pascal
 function DotEnvLoad(const APath: string = '.env'): TDotEnv;
