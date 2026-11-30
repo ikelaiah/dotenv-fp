@@ -1,8 +1,7 @@
 # Advanced Example
 
 This runnable example demonstrates prefixing, layered files, interpolation,
-typed validation, in-memory loading, redacted diagnostics, and safe key
-inspection.
+typed validation, in-memory loading, and the redacted report.
 
 Build all examples from the repository root:
 

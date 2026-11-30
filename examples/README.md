@@ -19,7 +19,7 @@ Continue in this order:
 | Example | Purpose |
 |---------|---------|
 | [`hello-dotenv`](hello-dotenv/hello_dotenv.pas) | Five-minute newcomer example |
-| [`basic`](basic/basic_example.pas) | Core API tour, arrays, interpolation, and redaction |
+| [`basic`](basic/basic_example.pas) | Core API tour, arrays, interpolation, and the redacted report |
 | [`advanced`](advanced/advanced_example.pas) | Prefixing, layered files, and in-memory configuration |
 | [`environment-aware`](environment-aware/environment_example.pas) | Self-contained `.env.{environment}` loading |
 | [`interactive-setup`](interactive-setup/setup_example.pas) | Prompts, validation, atomic saving, and example generation |

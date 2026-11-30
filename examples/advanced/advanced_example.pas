@@ -8,7 +8,7 @@ uses
 var
   Env: TDotEnv;
   Options: TDotEnvOptions;
-  Errors, Keys: TStringDynArray;
+  Errors: TStringDynArray;
   I: Integer;
 
 begin
@@ -16,7 +16,7 @@ begin
   WriteLn;
 
   try
-    WriteLn('--- Prefixing and redacted verbose-safe data ---');
+    WriteLn('--- Prefixing ---');
     Options := TDotEnvOptions.Default;
     Options.Override := True;
     Options.Prefix := 'ADV_PREFIXED_';
@@ -27,7 +27,8 @@ begin
       'API_TOKEN=replace-locally'
     );
     WriteLn('Prefixed port: ', Env.GetIntRequired('ADV_PREFIXED_PORT'));
-    WriteLn(Env.ToRedactedString);
+    WriteLn;
+    WriteLn(Env.ToReport);
     WriteLn;
 
     WriteLn('--- Layered files ---');
@@ -55,9 +56,8 @@ begin
     WriteLn('API endpoint: ', Env.GetRequired('ADV_API_ENDPOINT'));
     WriteLn('Database password configured: ', Env.Has('ADV_DATABASE_PASSWORD'));
 
-    WriteLn('Loaded files:');
-    for I := 0 to High(Env.LoadedFiles) do
-      WriteLn('  - ', Env.LoadedFiles[I]);
+    WriteLn;
+    WriteLn(Env.ToReport);
     WriteLn;
 
     WriteLn('--- Load from a string ---');
@@ -70,12 +70,6 @@ begin
     WriteLn('Name: ', Env.GetRequired('ADV_TEST_NAME'));
     WriteLn('Count: ', Env.GetIntRequired('ADV_TEST_COUNT'));
     WriteLn('Enabled: ', Env.GetBoolRequired('ADV_TEST_ENABLED'));
-    WriteLn;
-
-    WriteLn('--- Loaded keys, without values ---');
-    Keys := Env.Keys;
-    for I := 0 to High(Keys) do
-      WriteLn('  - ', Keys[I]);
   except
     on E: EDotEnvException do
     begin

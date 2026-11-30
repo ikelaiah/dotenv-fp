@@ -45,8 +45,9 @@ begin
       WriteLn('  - ', Hosts[I]);
 
     WriteLn;
-    WriteLn('Safe diagnostic view:');
-    WriteLn(Env.ToRedactedString);
+    WriteLn('Where every value came from (secrets redacted):');
+    WriteLn;
+    WriteLn(Env.ToReport);
   except
     on E: EDotEnvException do
     begin
