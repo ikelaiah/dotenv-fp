@@ -150,6 +150,24 @@ type
     procedure Test124_GetFloat_AcceptsDotUnderCommaLocale;
     procedure Test125_GetArray_EmptySeparatorReturnsWholeValue;
     procedure Test126_Save_PreservesUnixFileMode;
+    // v1.3.0
+    procedure Test127_Copy_IsIndependent;
+    procedure Test128_GenerateExample_DropsMultiLineValues;
+    procedure Test129_Interpolation_DollarAmountIsLiteral;
+    procedure Test130_Interpolation_EscapedBackslashBeforeReference;
+    procedure Test131_MultiLine_PreservesFirstLineTrailingSpaces;
+    procedure Test132_ExportPrefix_WithTab;
+    procedure Test133_LoadFromString_IgnoresByteOrderMark;
+    procedure Test134_Errors_RedactSecretValues;
+    procedure Test135_LoadRequired_DoesNotEchoWholeLine;
+    procedure Test136_ToRedactedString_HidesURLCredentials;
+    procedure Test137_ToReport_AlignsColumns;
+    procedure Test138_ToReport_ShowsFilesAndOSOverrides;
+    procedure Test139_Comments_HashNeedsWhitespace;
+    procedure Test140_Interpolation_DefaultValue;
+    procedure Test141_Interpolation_DefaultHoldsReferences;
+    procedure Test142_Interpolation_DefaultWithPrefix;
+    procedure Test143_Interpolation_DefaultIgnoredWhenDisabled;
   end;
 
 implementation
@@ -1653,6 +1671,267 @@ begin
   {$ELSE}
   CheckTrue(True, 'Unix-only behaviour');
   {$ENDIF}
+end;
+
+procedure WriteTextFile(const APath, AContent: string);
+var
+  Stream: TFileStream;
+begin
+  Stream := TFileStream.Create(APath, fmCreate);
+  try
+    Stream.WriteBuffer(AContent[1], Length(AContent));
+  finally
+    Stream.Free;
+  end;
+end;
+
+function ReadTextFile(const APath: string): string;
+var
+  Lines: TStringList;
+begin
+  Lines := TStringList.Create;
+  try
+    Lines.LoadFromFile(APath);
+    Result := Lines.Text;
+  finally
+    Lines.Free;
+  end;
+end;
+
+procedure TTestDotEnv.Test127_Copy_IsIndependent;
+var
+  Copied: TDotEnv;
+begin
+  FEnv.SetToEnv('SHARED', 'original');
+  Copied := FEnv;
+  Copied.SetToEnv('SHARED', 'changed');
+  CheckEquals('original', FEnv.Get('SHARED'), 'Original value is untouched');
+
+  Copied := FEnv;
+  FEnv.SetToEnv('ONLY_IN_ORIGINAL', '1');
+  Copied.SetToEnv('ONLY_IN_COPY', '1');
+  CheckTrue(FEnv.Has('ONLY_IN_ORIGINAL'), 'Original keeps its own key');
+  CheckTrue(Copied.Has('ONLY_IN_COPY'), 'Copy keeps its own key');
+  CheckFalse(Copied.Has('ONLY_IN_ORIGINAL'), 'Copy does not see later keys');
+end;
+
+procedure TTestDotEnv.Test128_GenerateExample_DropsMultiLineValues;
+const
+  SourceFile = 'test_example_multiline.env';
+  ExampleFile = 'test_example_multiline.out';
+begin
+  WriteTextFile(SourceFile,
+    'CERT="-----BEGIN' + LineEnding + 'TOPSECRETLINE' + LineEnding +
+    '-----END"' + LineEnding + 'STRAY_FRAGMENT' + LineEnding +
+    '# kept' + LineEnding + 'PORT=3000' + LineEnding);
+  try
+    CheckTrue(FEnv.GenerateExample(SourceFile, ExampleFile), 'Generated');
+    CheckEquals('CERT=' + LineEnding + '# kept' + LineEnding + 'PORT=' +
+      LineEnding, ReadTextFile(ExampleFile), 'Keys and comments only');
+  finally
+    DeleteFile(SourceFile);
+    DeleteFile(ExampleFile);
+  end;
+end;
+
+procedure TTestDotEnv.Test129_Interpolation_DollarAmountIsLiteral;
+begin
+  FEnv.LoadFromString('PRICE=$100' + LineEnding + 'TOTAL="$5 off"');
+  CheckEquals('$100', FEnv.Get('PRICE'), 'Unquoted amount');
+  CheckEquals('$5 off', FEnv.Get('TOTAL'), 'Quoted amount');
+end;
+
+procedure TTestDotEnv.Test130_Interpolation_EscapedBackslashBeforeReference;
+begin
+  FEnv.LoadFromString('NAME=world' + LineEnding + 'VALUE="C:\\$NAME"');
+  CheckEquals('C:\world', FEnv.Get('VALUE'), 'Backslash, then expansion');
+end;
+
+procedure TTestDotEnv.Test131_MultiLine_PreservesFirstLineTrailingSpaces;
+begin
+  FEnv.LoadFromString('TEXT="first  ' + LineEnding + 'second"');
+  CheckEquals('first  ' + #10 + 'second', FEnv.Get('TEXT'), 'Spaces kept');
+end;
+
+procedure TTestDotEnv.Test132_ExportPrefix_WithTab;
+begin
+  FEnv.LoadFromString('export' + #9 + 'TABBED=yes');
+  CheckEquals('yes', FEnv.Get('TABBED'), 'Tab after export accepted');
+end;
+
+procedure TTestDotEnv.Test133_LoadFromString_IgnoresByteOrderMark;
+begin
+  FEnv.LoadFromString(#$EF#$BB#$BF + 'FIRST=1');
+  CheckEquals('1', FEnv.Get('FIRST'), 'First key is readable');
+end;
+
+procedure TTestDotEnv.Test134_Errors_RedactSecretValues;
+var
+  Errors: TStringDynArray;
+  ErrorMessage: string;
+begin
+  ErrorMessage := '';
+  FEnv.LoadFromString('API_TOKEN=hunter2');
+  try
+    FEnv.GetIntRequired('API_TOKEN');
+  except
+    on E: EDotEnvParseError do
+      ErrorMessage := E.Message;
+  end;
+  CheckTrue(Pos('API_TOKEN', ErrorMessage) > 0, 'Key is named');
+  CheckTrue(Pos('hunter2', ErrorMessage) = 0, 'Getter hides the value');
+
+  CheckFalse(FEnv.ValidateSchema(
+    [TDotEnvSchemaItem.Create('API_TOKEN', dvkInteger)], Errors), 'Invalid');
+  CheckTrue(Pos('hunter2', Errors[0]) = 0, 'Schema hides the value');
+end;
+
+procedure TTestDotEnv.Test135_LoadRequired_DoesNotEchoWholeLine;
+const
+  TestFile = 'test_strict_preview.env';
+var
+  ErrorMessage: string;
+begin
+  ErrorMessage := '';
+  WriteTextFile(TestFile, 'GOOD=1' + LineEnding + 'MIISECRETKEYMATERIAL');
+  try
+    try
+      FEnv.LoadRequired(TestFile);
+    except
+      on E: EDotEnvParseError do
+        ErrorMessage := E.Message;
+    end;
+    CheckTrue(Pos(':2:', ErrorMessage) > 0, 'Line is reported');
+    CheckTrue(Pos('KEYMATERIAL', ErrorMessage) = 0, 'Line is shortened');
+    CheckFalse(FEnv.Has('GOOD'), 'Nothing is stored from an invalid file');
+  finally
+    DeleteFile(TestFile);
+  end;
+end;
+
+procedure TTestDotEnv.Test136_ToRedactedString_HidesURLCredentials;
+begin
+  FEnv.SetToEnv('DATABASE_URL', 'postgres://user:p@/s?s@host/db');
+  FEnv.SetToEnv('HOSTS', 'http://a:b@one,http://two/path');
+  FEnv.SetToEnv('SMTP_PASS', 'hunter2');
+  FEnv.SetToEnv('COMPASS', 'north');
+  CheckEquals(
+    'DATABASE_URL=postgres://[REDACTED]@host/db' + LineEnding +
+    'HOSTS=http://[REDACTED]@one,http://two/path' + LineEnding +
+    'SMTP_PASS=[REDACTED]' + LineEnding +
+    'COMPASS=north', FEnv.ToRedactedString, 'Only credentials are hidden');
+end;
+
+procedure TTestDotEnv.Test137_ToReport_AlignsColumns;
+begin
+  FEnv.LoadFromString(
+    'NAME="caf' + #$C3#$A9 + '\nbar"' + LineEnding +
+    'API_TOKEN=hunter2' + LineEnding +
+    'BLANK=');
+  FEnv.SetToEnv('LONG', StringOfChar('x', 100));
+  CheckEquals(
+    'KEY        VALUE' + StringOfChar(' ', 45) + 'SOURCE' + LineEnding +
+    '---------  ' + StringOfChar('-', 48) + '  ---------' + LineEnding +
+    'NAME       caf' + #$C3#$A9 + '\nbar' + StringOfChar(' ', 41) +
+      '(memory)' + LineEnding +
+    'API_TOKEN  [REDACTED]' + StringOfChar(' ', 40) + '(memory)' + LineEnding +
+    'BLANK      (empty)' + StringOfChar(' ', 43) + '(memory)' + LineEnding +
+    'LONG       ' + StringOfChar('x', 45) + '...  (runtime)' + LineEnding +
+    LineEnding + '4 variables, 0 files loaded',
+    FEnv.ToReport, 'Report layout');
+end;
+
+procedure TTestDotEnv.Test138_ToReport_ShowsFilesAndOSOverrides;
+const
+  TestFile = 'test_report.env';
+var
+  Report: string;
+begin
+  WriteTextFile(TestFile, 'DOTENV_TEST_REPORT=1' + LineEnding + 'PATH=ignored');
+  try
+    FEnv.Load(TestFile);
+    Report := FEnv.ToReport;
+    CheckTrue(Pos('DOTENV_TEST_REPORT  1', Report) > 0, 'File value listed');
+    CheckTrue(Pos('  ' + TestFile + LineEnding, Report) > 0, 'File named');
+    CheckTrue(Pos('  OS environment' + LineEnding, Report) > 0,
+      'The OS value that won is listed');
+    CheckTrue(Pos('2 variables, 1 file loaded', Report) > 0, 'Totals');
+
+    FEnv.SetToEnv('PATH', 'runtime');
+    CheckTrue(Pos('OS environment', FEnv.ToReport) = 0,
+      'A runtime value replaces the OS row');
+  finally
+    DeleteFile(TestFile);
+  end;
+end;
+
+procedure TTestDotEnv.Test139_Comments_HashNeedsWhitespace;
+begin
+  FEnv.LoadFromString(
+    'PASSWORD=abc#123' + LineEnding +
+    'URL=https://example.com/#/home  # comment' + LineEnding +
+    'COLOR=#ff0000' + LineEnding +
+    'EMPTY= # comment' + LineEnding +
+    'TABBED=value' + #9 + '# comment');
+  CheckEquals('abc#123', FEnv.Get('PASSWORD'), 'Hash inside a value');
+  CheckEquals('https://example.com/#/home', FEnv.Get('URL'), 'URL fragment');
+  CheckEquals('#ff0000', FEnv.Get('COLOR'), 'Hash right after the equals sign');
+  CheckEquals('', FEnv.Get('EMPTY'), 'Comment instead of a value');
+  CheckEquals('value', FEnv.Get('TABBED'), 'Tab before a comment');
+end;
+
+procedure TTestDotEnv.Test140_Interpolation_DefaultValue;
+begin
+  FEnv.LoadFromString(
+    'HOST=db' + LineEnding +
+    'BLANK=' + LineEnding +
+    'SET=${HOST:-localhost}' + LineEnding +
+    'UNSET=${DOTENV_TEST_UNSET:-localhost}:5432' + LineEnding +
+    'FROM_BLANK="${BLANK:-a b}"' + LineEnding +
+    'NO_DEFAULT=[${DOTENV_TEST_UNSET:-}]' + LineEnding +
+    'URL=${DOTENV_TEST_UNSET:-http://x:-1}' + LineEnding +
+    'LITERAL=''${DOTENV_TEST_UNSET:-x}''');
+  CheckEquals('db', FEnv.Get('SET'), 'A set variable ignores the default');
+  CheckEquals('localhost:5432', FEnv.Get('UNSET'), 'Unset uses the default');
+  CheckEquals('a b', FEnv.Get('FROM_BLANK'), 'Empty uses the default');
+  CheckEquals('[]', FEnv.Get('NO_DEFAULT'), 'Empty default');
+  CheckEquals('http://x:-1', FEnv.Get('URL'), 'Only the first :- separates');
+  CheckEquals('${DOTENV_TEST_UNSET:-x}', FEnv.Get('LITERAL'), 'Single quotes');
+end;
+
+procedure TTestDotEnv.Test141_Interpolation_DefaultHoldsReferences;
+begin
+  FEnv.LoadFromString(
+    'HOST=db' + LineEnding +
+    'NESTED=${DOTENV_TEST_A:-${DOTENV_TEST_B:-$HOST}}!' + LineEnding +
+    'ESCAPED="${DOTENV_TEST_A:-a\nb\$HOST}"' + LineEnding +
+    'UNCLOSED=${DOTENV_TEST_A:-${HOST}');
+  CheckEquals('db!', FEnv.Get('NESTED'), 'Nested defaults');
+  CheckEquals('a' + #10 + 'b$HOST', FEnv.Get('ESCAPED'), 'Escapes apply');
+  CheckEquals('${DOTENV_TEST_A:-db', FEnv.Get('UNCLOSED'),
+    'An unclosed reference stays literal');
+end;
+
+procedure TTestDotEnv.Test142_Interpolation_DefaultWithPrefix;
+var
+  Options: TDotEnvOptions;
+begin
+  Options := TDotEnvOptions.Default;
+  Options.Prefix := 'APP_';
+  FEnv := TDotEnv.CreateWithOptions(Options);
+  FEnv.LoadFromString('HOST=db' + LineEnding + 'URL=${HOST:-x}/${NONE:-y}');
+  CheckEquals('db/y', FEnv.Get('APP_URL'), 'Prefixed lookup, then default');
+end;
+
+procedure TTestDotEnv.Test143_Interpolation_DefaultIgnoredWhenDisabled;
+var
+  Options: TDotEnvOptions;
+begin
+  Options := TDotEnvOptions.Default;
+  Options.Interpolate := False;
+  FEnv := TDotEnv.CreateWithOptions(Options);
+  FEnv.LoadFromString('VALUE=${NONE:-x}');
+  CheckEquals('${NONE:-x}', FEnv.Get('VALUE'), 'Kept literally');
 end;
 
 initialization

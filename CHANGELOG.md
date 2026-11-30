@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-11-30
+
+### Added
+
+- `ToReport()`: aligned table of every variable, its redacted value and the
+  file it came from, including keys where the OS environment won
+- `TDotEnvPair.Source`
+- `${VAR:-default}`: used when `VAR` is unset or empty; defaults may contain
+  references
+- Verbose mode reports keys skipped because the OS environment already sets
+  them
+
+### Security
+
+- `GenerateExample()` no longer copies the lines of multi-line values, or
+  lines that are not valid entries, into the example file
+- Error messages no longer contain the values of likely secrets, and quote
+  only the start of a malformed line
+- Redaction also covers `PASSWD`, `PASSPHRASE`, `ACCESS_KEY`, `APIKEY`,
+  `*_PASS`, `*_PWD` and credentials inside URLs
+
+### Fixed
+
+- Changing a copy of a `TDotEnv` no longer changes the original
+- `$` followed by a digit, as in `PRICE=$100`, is literal instead of empty
+- `"\\$VAR"` is a backslash followed by the value of `VAR`
+- Trailing spaces on the first line of a multi-line value are kept
+- `export` followed by a tab is recognised
+- `LoadFromString()` ignores a UTF-8 byte order mark
+
+### Changed
+
+- **Behaviour:** in unquoted values `#` starts a comment only after
+  whitespace, so `PASSWORD=abc#123` and `COLOR=#ff0000` load in full. To keep
+  the old result of `value#comment`, write `value #comment`
+- `GenerateExample()` replaces its destination atomically, as `Save()` does
+- An unreadable file raises `EDotEnvException` from `Load()` too
+- One entry reader now serves loading, strict checking and
+  `GenerateExample()`; the unit is a third shorter
+- Shorter README with diagrams; API details live in `docs/`
+
 ## [1.2.2] - 2026-11-08
 
 ### Fixed
@@ -128,7 +169,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Comprehensive test suite
 - Documentation and examples
 
-[Unreleased]: https://github.com/ikelaiah/dotenv-fp/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/ikelaiah/dotenv-fp/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/ikelaiah/dotenv-fp/compare/v1.2.2...v1.3.0
+[1.2.2]: https://github.com/ikelaiah/dotenv-fp/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/ikelaiah/dotenv-fp/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/ikelaiah/dotenv-fp/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/ikelaiah/dotenv-fp/releases/tag/v1.1.0

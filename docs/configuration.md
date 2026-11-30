@@ -60,7 +60,7 @@ WriteLn(Env.Get('APP_PORT'));  // Uses the value loaded from .env
 
 **Default:** `True`
 
-Enables variable interpolation using `${VAR}` or `$VAR` syntax.
+Enables variable interpolation using `${VAR}`, `$VAR` or `${VAR:-default}`.
 
 ```bash
 # .env file
@@ -84,6 +84,7 @@ WriteLn(Env.Get('API_ENDPOINT'));  // '${BASE_URL}/v1/users' (literal)
 **Resolution order:**
 1. Variables defined earlier in the same `.env` file
 2. System environment variables
+3. The default, when written as `${VAR:-default}`
 
 Single-quoted values are always literal. In double-quoted values, use `\$` when
 a dollar sign must remain literal instead of starting interpolation. `\$` is
@@ -105,6 +106,7 @@ Env.Load;
 // Outputs:
 // DotEnv: Loaded DATABASE_PASSWORD=[REDACTED]
 // DotEnv: Loaded APP_PORT=3000
+// DotEnv: Skipped APP_DEBUG (already set in the OS environment)
 // ...
 ```
 

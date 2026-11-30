@@ -3,7 +3,7 @@ program environment_example;
 {$mode objfpc}{$H+}{$J-}
 
 uses
-  Classes, SysUtils, Types, DotEnv;
+  Classes, SysUtils, DotEnv;
 
 const
   DemoFileNames: array[0..2] of string = (
@@ -78,8 +78,6 @@ procedure DemonstrateEnvironment(const AEnvironment: string);
 var
   Env: TDotEnv;
   Options: TDotEnvOptions;
-  Files: TStringDynArray;
-  I: Integer;
 begin
   Options := TDotEnvOptions.Default;
   Options.Override := True;  // Keep the self-contained demo deterministic.
@@ -95,15 +93,9 @@ begin
     TDotEnvSchemaItem.Create('DEMO_LOG_LEVEL')
   ]);
 
-  WriteLn('Environment: ', AEnvironment);
-  WriteLn('  Application: ', Env.GetRequired('DEMO_APP_NAME'));
-  WriteLn('  Port: ', Env.GetIntRequired('DEMO_PORT'));
-  WriteLn('  Debug: ', Env.GetBoolRequired('DEMO_DEBUG'));
-  WriteLn('  Log level: ', Env.GetRequired('DEMO_LOG_LEVEL'));
-  WriteLn('  Files:');
-  Files := Env.LoadedFiles;
-  for I := 0 to High(Files) do
-    WriteLn('    - ', ExtractFileName(Files[I]));
+  WriteLn('--- ', AEnvironment, ' ---');
+  WriteLn;
+  WriteLn(Env.ToReport);
   WriteLn;
 end;
 
@@ -139,7 +131,8 @@ begin
       Env := TDotEnv.CreateWithOptions(Options);
       Env.LoadForEnvironment;
       WriteLn('Auto-detected environment: ', DetectedEnvironment);
-      WriteLn('Auto-detected load count: ', Env.Count);
+      WriteLn;
+      WriteLn(Env.ToReport);
     except
       on E: Exception do
       begin

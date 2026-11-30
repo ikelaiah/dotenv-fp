@@ -1,7 +1,7 @@
 # Basic API Tour
 
 This runnable example builds on `hello-dotenv` with arrays, interpolation,
-aggregate typed validation, and redacted diagnostics. It never prints the
+aggregate typed validation, and the redacted report. It never prints the
 configured secret value.
 
 From the repository root, build every example first:

@@ -1,114 +1,65 @@
 (*
-  ==========================================================================
-  DotEnv.pas - A dotenv library for Free Pascal 3.2.2+
-  ==========================================================================
-  
-  This unit provides functionality to load environment variables from .env
-  files, similar to the popular python-dotenv library. It's designed to help
-  manage application configuration without hardcoding sensitive data.
-  
-  FEATURES:
-  --------------------------------------------------------------------------
-  - Load environment variables from .env files
-  - Variable interpolation (${VAR} and $VAR syntax)
-  - Multi-line values support (using quotes)
-  - Quoted values (single quotes, double quotes, or unquoted)
-  - Export prefix support (for shell compatibility)
-  - Comments support (# for line and inline comments)
-  - Type-safe getters with defaults (GetInt, GetBool, GetFloat, GetArray)
-  - Required variable validation with custom exceptions
-  - Multiple file loading (.env, .env.local, .env.production, etc.)
-  - Key prefixing (add APP_ prefix to all loaded keys)
-  - Zero memory leaks using advanced records
-  
-  BASIC USAGE:
-  --------------------------------------------------------------------------
-    uses DotEnv;
-    
+  DotEnv.pas - load, validate and save .env files in Free Pascal 3.2.2+
+
     var
       Env: TDotEnv;
     begin
-      Env := TDotEnv.Create;
-      Env.Load;  // Loads .env from current directory
-      WriteLn(Env.Get('DATABASE_URL'));
-      WriteLn(Env.GetInt('PORT', 3000));
-      WriteLn(Env.GetBool('DEBUG', False));
-    end;
-  
-  ADVANCED USAGE WITH OPTIONS:
-  --------------------------------------------------------------------------
-    var
-      Env: TDotEnv;
-      Options: TDotEnvOptions;
-    begin
-      Options := TDotEnvOptions.Default;
-      Options.Override := True;    // Override existing env vars
-      Options.Prefix := 'APP_';    // Add prefix to all keys
-      
-      Env := TDotEnv.CreateWithOptions(Options);
-      Env.LoadMultiple(['.env', '.env.local']);
-    end;
-  
-  ARCHITECTURE NOTES:
-  --------------------------------------------------------------------------
-  This library uses Free Pascal's "advanced records" feature, which allows
-  records to have methods, constructors, and properties similar to classes.
-  The key advantage is automatic memory management - no need to call Free!
-  
-  The main components are:
-  - TDotEnvOptions: Configuration record for customizing load behavior
-  - TDotEnvValues: Internal storage for parsed key-value pairs
-  - TDotEnv: Main record that users interact with
-  - EDotEnvException: Base exception class with specialized subclasses
-  
+      Env := TDotEnv.Create;             // always start here; nothing to free
+      Env.LoadRequired('.env');          // or Load: missing file is not an error
+      WriteLn(Env.Get('APP_NAME'));
+      WriteLn(Env.GetInt('APP_PORT', 3000));
+      WriteLn(Env.ToReport);             // what was loaded, and from where
+    end.
+
+  HOW IT WORKS
+
+    file, stream or string
+        |
+        v
+    ReadEntry     one KEY=value entry, joining multi-line quoted values
+        |
+        v
+    DecodeValue   escapes and variable references
+        |
+        v
+    Store         the OS environment wins unless Options.Override is set
+        |
+        v
+    Get, GetInt, ValidateSchema, Save, ToReport ...
+
+  The public API is documented in the interface section. The implementation
+  comments only explain why, not what.
+
   LICENSE: MIT
-  AUTHOR: ikelaiah
-  VERSION: 1.2.2
-  ==========================================================================
+  AUTHOR:  ikelaiah
+  VERSION: 1.3.0
 *)
 unit DotEnv;
 
-(* Compiler directives:
-   - objfpc: Use Object Free Pascal dialect (modern OOP features)
-   - H+: Use AnsiString as default string type (long strings)
-   - advancedrecords: Enable methods and properties in records *)
-{$mode objfpc}{$H+}
+{$mode objfpc}{$H+}{$J-}
 {$modeswitch advancedrecords}
 
 interface
 
 uses
-  Classes,   // TStringList, TStream - for file and string handling
-  SysUtils,  // File operations, string conversions, exceptions
-  StrUtils,  // AnsiStartsStr - for string prefix checking
-  Types      // TStringDynArray - dynamic array of strings
-  {$IFDEF MSWINDOWS}, Windows{$ENDIF}
-  {$IFDEF UNIX}, BaseUnix{$ENDIF};
+  Classes,   // TStream, TStringList
+  SysUtils,  // Exception, files, conversions
+  Types;     // TStringDynArray
 
 type
-  (*
-    TDotEnvPair - Key-value pair for environment variables
-    --------------------------------------------------------------------------
-    A simple record to store a single environment variable with its key and
-    value. Used internally by TDotEnvValues and returned by AsArray method.
-    
-    Example:
-      var Pair: TDotEnvPair;
-      Pair.Key := 'DATABASE_URL';
-      Pair.Value := 'postgresql://localhost/mydb';
-  *)
+  // One loaded variable and where it came from.
   TDotEnvPair = record
-    Key: string;    // The variable name, e.g., 'DATABASE_URL'
-    Value: string;  // The variable value, e.g., 'postgresql://localhost/mydb'
+    Key: string;
+    Value: string;
+    Source: string;  // File path, '(memory)' or '(runtime)'
   end;
-  
-  // Dynamic array of TDotEnvPair - used for bulk operations
+
   TDotEnvPairArray = array of TDotEnvPair;
 
-  // Supported value types for aggregate configuration validation.
+  // Value types understood by ValidateSchema.
   TDotEnvValueKind = (dvkString, dvkInteger, dvkBoolean, dvkFloat);
 
-  (* Describes one required configuration value and its expected type.
+  (* One required key and its expected type.
      Example: TDotEnvSchemaItem.Create('PORT', dvkInteger) *)
   TDotEnvSchemaItem = record
     Key: string;
@@ -117,565 +68,269 @@ type
       AValueKind: TDotEnvValueKind = dvkString): TDotEnvSchemaItem; static;
   end;
 
-  (*
-    TDotEnvOptions - Configuration options for loading .env files
-    --------------------------------------------------------------------------
-    This record holds all configuration options that control how .env files
-    are parsed and how values are processed. Use TDotEnvOptions.Default to
-    get sensible defaults, then customize as needed.
-    
-    Example:
-      var Options: TDotEnvOptions;
-      Options := TDotEnvOptions.Default;
-      Options.Override := True;     // Override system env vars
-      Options.Prefix := 'MYAPP_';   // Add prefix to all keys
-  *)
+  (* Loading options. Start from TDotEnvOptions.Default and change what you
+     need, then pass the record to TDotEnv.CreateWithOptions. *)
   TDotEnvOptions = record
-    (* When True, values from .env override existing system environment
-       variables. When False (default), existing system vars are preserved.
-       Use True for development, False for production. *)
+    // True: file values win over OS variables of the same name. Default: False.
     Override: Boolean;
-    
-    (* When True (default), enables ${VAR} and $VAR variable interpolation.
-       Variables are resolved from: 1) previously loaded values, 2) system env.
-       Set to False if you need literal ${} in your values. *)
+    // True: expand $VAR, ${VAR} and ${VAR:-default}. Default: True.
     Interpolate: Boolean;
-    
-    (* Reserved for source compatibility. Files should be UTF-8.
-       This field is currently ignored and may be replaced by an explicit
-       encoding API in a future major release. *)
+    // Reserved and ignored; files are read as UTF-8.
     Encoding: string;
-    
-    (* When True, prints debug information during loading.
-       Values for likely secret keys are replaced by [REDACTED].
-       Useful for troubleshooting which values are being loaded. *)
+    // True: print what is being loaded, with likely secrets redacted.
     Verbose: Boolean;
-    
-    (* Prefix to add to all loaded variable names.
-       Example: If Prefix='APP_' and .env has KEY=value,
-       it becomes accessible as 'APP_KEY'.
-       Useful for namespacing when loading multiple .env files. *)
+    // Prepended to every loaded key: with 'APP_', PORT becomes APP_PORT.
     Prefix: string;
-    
-    (* Returns a TDotEnvOptions record with sensible default values:
-       - Override: False (don't override system env vars)
-       - Interpolate: True (enable ${VAR} syntax)
-       - Encoding: 'UTF-8'
-       - Verbose: False (quiet mode)
-       - Prefix: '' (no prefix) *)
+
     class function Default: TDotEnvOptions; static;
   end;
 
-  (*
-    TDotEnvValues - Internal storage for parsed key-value pairs
-    --------------------------------------------------------------------------
-    This is an internal data structure that stores all loaded environment
-    variables. It uses a dynamic array with manual growth management for
-    efficiency. Users typically don't interact with this directly.
-    
-    IMPLEMENTATION NOTES:
-    - Uses a simple linear search for Find() - adequate for typical .env sizes
-    - Array grows by doubling capacity when full (amortized O(1) insertion)
-    - Add() updates existing keys instead of creating duplicates
-  *)
+  (* Ordered key/value storage used by TDotEnv. Lookup is linear, which is
+     ample for the size of a .env file. Call Init before first use. *)
   TDotEnvValues = record
   private
-    FItems: TDotEnvPairArray;  // Storage array for key-value pairs
-    FCount: Integer;           // Number of items currently stored
-    
-    (* Doubles the capacity of FItems array when more space is needed.
-       Initial capacity is 16, then grows to 32, 64, 128, etc. *)
-    procedure Grow;
+    FItems: TDotEnvPairArray;
+    FCount: Integer;
   public
-    (* Initializes the record - MUST be called before first use.
-       Sets FItems to empty array and FCount to 0. *)
     procedure Init;
-    
-    (* Adds or updates a key-value pair.
-       If key exists, updates the value. Otherwise, adds new pair. *)
-    procedure Add(const AKey, AValue: string);
-    
-    (* Searches for a key and returns its index, or -1 if not found.
-       Uses linear search - O(n) complexity. *)
+    // Adds a pair, or replaces the value and source of an existing key.
+    procedure Add(const AKey, AValue: string; const ASource: string = '');
+    // Index of a key, or -1.
     function Find(const AKey: string): Integer;
-    
-    // Gets a value by key, returning ADefault if not found.
     function Get(const AKey: string; const ADefault: string = ''): string;
-    
-    // Removes all stored key-value pairs.
     procedure Clear;
-    
-    // Returns the number of stored key-value pairs.
     function Count: Integer;
-    
-    (* Returns the key-value pair at the specified index.
-       Returns empty pair if index is out of bounds. *)
+    // Pair at an index; an empty pair when out of bounds.
     function GetPair(AIndex: Integer): TDotEnvPair;
   end;
 
-  (*
-    TDotEnv - Main dotenv record for loading and accessing environment variables
-    --------------------------------------------------------------------------
-    This is the primary type that users interact with. It handles:
-    - Loading .env files from disk or strings
-    - Parsing various value formats (quoted, unquoted, multi-line)
-    - Variable interpolation (${VAR} and $VAR syntax)
-    - Type-safe value retrieval with defaults
-    - Validation of required variables
-    
-    IMPORTANT: This is an "advanced record" - it has methods like a class
-    but doesn't require manual memory management (no Free needed!).
-    
-    BASIC EXAMPLE:
-      var Env: TDotEnv;
-      Env := TDotEnv.Create;
-      Env.Load;  // Loads .env from current directory
-      WriteLn(Env.Get('DATABASE_URL'));
-  *)
+  (* The main type. It is an advanced record: create it with Create or
+     CreateWithOptions, copy it freely, never free it. *)
   TDotEnv = record
   private
-    FValues: TDotEnvValues;      // Internal storage for loaded key-value pairs
-    FOptions: TDotEnvOptions;    // Configuration options for loading/parsing
-    FLoaded: Boolean;            // True if at least one file was loaded successfully
-    FLoadedFiles: TStringDynArray;  // List of files that were successfully loaded
-    
-    (* -----------------------------------------------------------------------
-       PRIVATE PARSING METHODS
-       These methods handle the complex task of parsing .env file syntax.
-       ----------------------------------------------------------------------- *)
-    
-    (* Parses every KEY=value entry in ALines into FValues.
-       AFromFile: when True, honours Override and Verbose (file loading);
-       in-memory sources always store their values. *)
-    procedure ParseLines(const ALines: TStringList; AFromFile: Boolean);
+    FValues: TDotEnvValues;
+    FOptions: TDotEnvOptions;
+    FLoaded: Boolean;
+    FLoadedFiles: TStringDynArray;
+    FShadowedKeys: TStringDynArray;  // In a file, but the OS variable won
 
-    (* Processes a raw value string, handling quotes and escape sequences.
-       AQuoteChar: #0 for unquoted, '"' for double-quoted, '''' for single-quoted.
-       For double quotes: processes \n, \r, \t, \\, \" escape sequences.
-       For single quotes: returns literal value (no escape processing).
-       For unquoted: strips inline comments (everything after #). *)
-    function ParseValue(const ARawValue: string; AQuoteChar: Char): string;
-    
-    (* Performs variable interpolation on a value string.
-       Replaces ${VAR} and $VAR with their values.
-       Resolution order: 1) loaded values, 2) system environment. *)
-    function InterpolateValue(const AValue: string): string;
-    
-    (* Expands a single variable name to its value.
-       First checks loaded values, then system environment.
-       Returns empty string if variable not found. *)
-    function ExpandVariable(const AVarName: string): string;
-    
-    (* Handles multi-line values that span multiple lines in the file.
-       Called when opening quote is found but closing quote is not on same line.
-       Continues reading lines until an unescaped closing quote is found. *)
-    function ParseMultiLine(const ALines: TStringList; var AIndex: Integer; 
-      const AStartValue: string; AQuoteChar: Char): string;
-    
-    (* Detects if a value starts with a quote character.
-       Returns the value with opening quote removed.
-       Sets AQuoteChar to the quote character, or #0 if unquoted. *)
-    function DetectQuote(const AValue: string; out AQuoteChar: Char): string;
-
-    (* Validates file syntax before strict loading. Raises an actionable
-       exception containing the absolute path, line number, key and reason. *)
-    procedure ValidateFileSyntax(const AFullPath: string);
+    procedure Log(const AMessage: string);
+    procedure LoadFile(const APath: string; AStrict: Boolean);
+    procedure ParseLines(ALines: TStrings; const ASource: string;
+      AFromFile: Boolean);
+    function DecodeValue(const ARaw: string; AQuote: Char): string;
+    function ExpandVariable(const AName: string): string;
   public
-    (* =====================================================================
-       INITIALIZATION METHODS
-       ===================================================================== *)
-    
-    (* Creates a new TDotEnv instance with default options.
-       This is the standard way to create a TDotEnv.
-       Example: Env := TDotEnv.Create; *)
+    // ---- Creating -------------------------------------------------------
+
     class function Create: TDotEnv; static;
-    
-    (* Creates a new TDotEnv instance with custom options.
-       Use this when you need to customize loading behavior.
-       Example:
-         Options := TDotEnvOptions.Default;
-         Options.Override := True;
-         Env := TDotEnv.CreateWithOptions(Options); *)
-    class function CreateWithOptions(const AOptions: TDotEnvOptions): TDotEnv; static;
-    
-    (* =====================================================================
-       LOADING METHODS
-       ===================================================================== *)
-    
-    (* Loads environment variables from a file.
-       APath: Path to .env file (default: '.env' in current directory)
-       Returns: True if file was found and loaded successfully.
-       Note: Silently returns False if file doesn't exist (no exception). *)
+    class function CreateWithOptions(
+      const AOptions: TDotEnvOptions): TDotEnv; static;
+
+    // ---- Loading --------------------------------------------------------
+
+    // Permissive: returns False if the file is missing, skips bad lines.
     function Load(const APath: string = '.env'): Boolean;
 
-    (* Strict counterpart to Load. Raises EDotEnvFileNotFound when the file is
-       absent and EDotEnvParseError for malformed lines. Existing Load callers
-       retain their permissive, Boolean-returning behavior. *)
+    (* Strict: raises EDotEnvFileNotFound if the file is missing, or
+       EDotEnvParseError naming the file, line and reason. Nothing is stored
+       unless the whole file is valid. *)
     function LoadRequired(const APath: string = '.env'): Boolean;
-    
-    (* Loads environment variables from a TStream.
-       Useful for loading from resources, network, or memory.
-       Returns: True if stream was parsed successfully. *)
+
+    // In-memory sources are permissive and always store their values.
     function LoadFromStream(AStream: TStream): Boolean;
-    
-    (* Loads environment variables from a string.
-       Great for testing or loading from non-file sources.
-       Example: Env.LoadFromString('KEY=value' + LineEnding + 'OTHER=test'); *)
     function LoadFromString(const AContent: string): Boolean;
-    
-    (* Loads multiple .env files in sequence.
-       Later files override values from earlier files.
-       Returns: True if at least one file was loaded.
-       Example: Env.LoadMultiple(['.env', '.env.local', '.env.development']); *)
+
+    // Loads in order; later files win. True if at least one file loaded.
     function LoadMultiple(const APaths: array of string): Boolean;
 
-    (* Loads environment-specific .env files automatically.
-       First loads .env (base config), then .env.{environment} (overrides).
-       If AEnvironment is empty, tries to detect from APP_ENV or NODE_ENV.
-       If no environment detected, only loads .env.
-       Example:
-         Env.LoadForEnvironment('development');  // Loads .env + .env.development
-         Env.LoadForEnvironment('production');   // Loads .env + .env.production
-         Env.LoadForEnvironment();               // Auto-detect from environment *)
+    (* Loads .env, then .env.{environment}. When AEnvironment is empty it is
+       read from the OS variables APP_ENV, then NODE_ENV. *)
     function LoadForEnvironment(const AEnvironment: string = ''): Boolean;
-    
-    (* =====================================================================
-       STRING GETTERS
-       ===================================================================== *)
-    
-    (* Gets a string value by key.
-       Falls back to system environment if not in loaded values.
-       Returns ADefault if key not found anywhere.
-       Example: DbUrl := Env.Get('DATABASE_URL', 'sqlite://local.db'); *)
-    function Get(const AKey: string; const ADefault: string = ''): string;
 
-    (* Gets a required string value by key.
-       Raises EDotEnvMissingKey if the key doesn't exist.
-       Use this for configuration that MUST be present. *)
+    // ---- Reading --------------------------------------------------------
+    // Loaded values come first, then the OS environment, then the default.
+    // Required variants raise EDotEnvMissingKey when missing or empty, and
+    // EDotEnvParseError when the value has the wrong type.
+
+    function Get(const AKey: string; const ADefault: string = ''): string;
     function GetRequired(const AKey: string): string;
 
-    (* Gets a value by key, prompts user if missing.
-       Useful for interactive setup scripts or first-run configuration.
-       If key exists, returns its value.
-       If key missing, prompts user with APrompt and optional default.
-       The entered value is stored but NOT saved to file automatically.
-       Example:
-         DbUrl := Env.GetOrPrompt('DATABASE_URL',
-                                  'Enter database URL',
-                                  'postgres://localhost/mydb'); *)
-    function GetOrPrompt(const AKey, APrompt: string; const ADefault: string = ''): string;
-    
-    (* =====================================================================
-       INTEGER GETTERS
-       ===================================================================== *)
-    
-    (* Gets an integer value by key.
-       Returns ADefault if key not found or value is not a valid integer.
-       Example: Port := Env.GetInt('PORT', 3000); *)
+    // Invalid integers return ADefault.
     function GetInt(const AKey: string; const ADefault: Integer = 0): Integer;
-    
-    (* Gets a required integer value by key.
-       Raises EDotEnvMissingKey if key doesn't exist.
-       Raises EDotEnvParseError if value is not a valid integer. *)
     function GetIntRequired(const AKey: string): Integer;
-    
-    (* =====================================================================
-       BOOLEAN GETTERS
-       ===================================================================== *)
-    
-    (* Gets a boolean value by key.
-       Recognizes: 'true', '1', 'yes', 'on' as True (case-insensitive).
-       Everything else (including empty) returns ADefault.
-       Example: Debug := Env.GetBool('DEBUG', False); *)
-    function GetBool(const AKey: string; const ADefault: Boolean = False): Boolean;
-    
-    (* Gets a required boolean value by key.
-       Raises EDotEnvMissingKey if key doesn't exist. *)
+
+    (* True for true/1/yes/on in any case. Any other value is False; ADefault
+       applies only when the key is missing or empty. *)
+    function GetBool(const AKey: string;
+      const ADefault: Boolean = False): Boolean;
     function GetBoolRequired(const AKey: string): Boolean;
-    
-    (* =====================================================================
-       FLOAT GETTERS
-       ===================================================================== *)
-    
-    (* Gets a floating-point value by key.
-       Accepts '.' as decimal separator on every locale (and the locale's own).
-       Returns ADefault if key not found or value is not a valid number.
-       Example: Rate := Env.GetFloat('TAX_RATE', 0.07); *)
+
+    // '.' is a decimal separator on every locale. Invalid returns ADefault.
     function GetFloat(const AKey: string; const ADefault: Double = 0.0): Double;
-    
-    (* Gets a required float value by key.
-       Raises EDotEnvMissingKey if key doesn't exist.
-       Raises EDotEnvParseError if value is not a valid float. *)
     function GetFloatRequired(const AKey: string): Double;
-    
-    (* =====================================================================
-       ARRAY GETTER
-       ===================================================================== *)
-    
-    (* Splits a value by separator into an array of strings.
-       Useful for comma-separated lists like ALLOWED_HOSTS=host1,host2,host3.
-       Each element is trimmed of whitespace.
-       Example:
-         Hosts := Env.GetArray('ALLOWED_HOSTS');        // Split by comma
-         Tags := Env.GetArray('TAGS', ';');             // Split by semicolon *)
-    function GetArray(const AKey: string; const ASeparator: string = ','): TStringDynArray;
-    
-    (* =====================================================================
-       UTILITY METHODS
-       ===================================================================== *)
-    
-    (* Checks if a key exists in loaded values OR system environment.
-       Example: if Env.Has('OPTIONAL_FEATURE') then EnableFeature; *)
-    function Has(const AKey: string): Boolean;
-    
-    (* Returns an array of all loaded key names.
-       Does NOT include system environment variables. *)
-    function Keys: TStringDynArray;
-    
-    (* Returns an array of all loaded values.
-       Order corresponds to Keys array. *)
-    function Values: TStringDynArray;
-    
-    (* Returns all loaded key-value pairs as an array of TDotEnvPair.
-       Useful for iterating over all loaded variables. *)
-    function AsArray: TDotEnvPairArray;
-    
-    (* Returns the number of loaded key-value pairs.
-       Does NOT count system environment variables. *)
-    function Count: Integer;
-    
-    (* =====================================================================
-       VALIDATION METHODS
-       ===================================================================== *)
-    
-    (* Checks if all required keys exist (in loaded values OR system env).
-       Returns True if ALL keys are present, False otherwise.
-       Example: if not Env.Validate(['DB_URL', 'SECRET']) then Halt(1); *)
-    function Validate(const ARequiredKeys: array of string): Boolean;
-    
-    (* Returns an array of keys that are missing from the required list.
-       Useful for telling users exactly what configuration is missing.
-       Example:
-         Missing := Env.GetMissing(['DB_URL', 'SECRET', 'PORT']);
-         for Key in Missing do WriteLn('Missing: ', Key); *)
-    function GetMissing(const ARequiredKeys: array of string): TStringDynArray;
 
-    (* Validates all schema entries and returns every missing or incorrectly
-       typed value in AErrors. It does not stop after the first problem. *)
-    function ValidateSchema(const ASchema: array of TDotEnvSchemaItem;
-      out AErrors: TStringDynArray): Boolean;
+    // Splits on the first character of ASeparator and trims each element.
+    function GetArray(const AKey: string;
+      const ASeparator: string = ','): TStringDynArray;
 
-    (* Raises EDotEnvValidationError containing every schema problem. *)
-    procedure ValidateSchemaRequired(const ASchema: array of TDotEnvSchemaItem);
-    
-    (* =====================================================================
-       ENVIRONMENT INTERACTION
-       ===================================================================== *)
+    (* Returns the value, or asks for it on the console and keeps the answer
+       in memory. Call Save to persist it. *)
+    function GetOrPrompt(const AKey, APrompt: string;
+      const ADefault: string = ''): string;
 
-    (* Sets a key-value pair in the internal storage.
-       Does NOT modify system environment variables.
-       Useful for programmatically adding configuration at runtime. *)
+    // Reads the OS environment only, bypassing loaded values.
+    function GetFromEnv(const AKey: string;
+      const ADefault: string = ''): string;
+
+    // Sets a value in this instance only; the OS environment is untouched.
     procedure SetToEnv(const AKey, AValue: string);
 
-    (* Gets a value directly from system environment (bypasses loaded values).
-       Returns ADefault if the system env var is not set. *)
-    function GetFromEnv(const AKey: string; const ADefault: string = ''): string;
+    // ---- Inspecting -----------------------------------------------------
+    // Keys, Values, AsArray and Count cover loaded values, not the OS.
 
-    (* =====================================================================
-       FILE OPERATIONS
-       ===================================================================== *)
+    // True when loaded (even if empty) or set in the OS environment.
+    function Has(const AKey: string): Boolean;
+    function Keys: TStringDynArray;
+    function Values: TStringDynArray;
+    function AsArray: TDotEnvPairArray;
+    function Count: Integer;
+    function LoadedFiles: TStringDynArray;
 
-    (* Saves all loaded key-value pairs to a .env file.
-       Format: KEY=value (one per line)
-       Returns: True if file was saved successfully.
-       Example:
-         Env.SetToEnv('DATABASE_URL', 'postgres://...');
-         Env.Save('.env'); *)
+    // ---- Validating -----------------------------------------------------
+
+    // Presence only: an empty value counts as present.
+    function Validate(const ARequiredKeys: array of string): Boolean;
+    function GetMissing(const ARequiredKeys: array of string): TStringDynArray;
+
+    // Presence and type. Reports every problem, not just the first.
+    function ValidateSchema(const ASchema: array of TDotEnvSchemaItem;
+      out AErrors: TStringDynArray): Boolean;
+    // Same, but raises EDotEnvValidationError listing every problem.
+    procedure ValidateSchemaRequired(const ASchema: array of TDotEnvSchemaItem);
+
+    // ---- Writing --------------------------------------------------------
+    // Both replace the destination atomically; False if it cannot be written.
+
+    // Writes quoted, escaped values that Load reads back unchanged.
     function Save(const APath: string = '.env'): Boolean;
 
-    (* Generates an example .env file with keys but empty values.
-       Useful for creating .env.example files for version control.
-       ASourcePath: Source .env file to read (default: '.env')
-       ADestPath: Destination example file (default: '.env.example')
-       Returns: True if example file was created successfully.
-       Example:
-         Env.GenerateExample('.env', '.env.example'); *)
+    // Keeps keys, comments and blank lines; drops every value.
     function GenerateExample(const ASourcePath: string = '.env';
-                            const ADestPath: string = '.env.example'): Boolean;
-    
-    (* =====================================================================
-       DEBUG METHODS
-       ===================================================================== *)
-    
-    (* Returns a string representation of all loaded key-value pairs.
-       Format: "KEY1=value1\nKEY2=value2\n..."
-       WARNING: includes secrets. Prefer ToRedactedString for logs. *)
+      const ADestPath: string = '.env.example'): Boolean;
+
+    // ---- Displaying -----------------------------------------------------
+
+    // KEY=value lines INCLUDING SECRETS. Do not log.
     function ToString: string;
 
-    (* Returns all loaded pairs while replacing values of commonly sensitive
-       keys (passwords, secrets, tokens, credentials and private/API keys). *)
+    // KEY=value lines with likely secrets and URL credentials redacted.
     function ToRedactedString: string;
-    
-    (* Returns the list of file paths that were successfully loaded.
-       Useful for debugging which files contributed to configuration. *)
-    function LoadedFiles: TStringDynArray;
-    
-    (* =====================================================================
-       PROPERTIES
-       ===================================================================== *)
-    
-    (* Read/write access to configuration options.
-       Can be modified after Create but before Load. *)
+
+    (* Aligned table of every variable, its redacted value and its source,
+       including keys where an OS variable won over a file. *)
+    function ToReport: string;
+
+    // ---- Properties -----------------------------------------------------
+
     property Options: TDotEnvOptions read FOptions write FOptions;
-    
-    // True if at least one file was successfully loaded.
+    // True once any file, stream or string was loaded.
     property Loaded: Boolean read FLoaded;
   end;
 
-  (*
-    Exception classes for dotenv errors
-    --------------------------------------------------------------------------
-    These exceptions allow calling code to handle specific error conditions.
-    All inherit from EDotEnvException for easy catch-all handling.
-    
-    Example:
-      try
-        Secret := Env.GetRequired('SECRET_KEY');
-      except
-        on E: EDotEnvMissingKey do
-          WriteLn('Configuration error: ', E.Message);
-      end;
-  *)
-  
-  // Base exception class - catch this to handle any dotenv error
+  // Base class: catch this to handle any dotenv error.
   EDotEnvException = class(Exception);
-  
-  // Raised when GetRequired/GetIntRequired/etc. can't find a key
+  // A required key is missing or empty.
   EDotEnvMissingKey = class(EDotEnvException);
-  
-  // Raised when a value can't be converted to the requested type
+  // Malformed file, or a value of the wrong type.
   EDotEnvParseError = class(EDotEnvException);
-
-  // Raised when aggregate schema validation finds one or more problems
+  // Raised by ValidateSchemaRequired.
   EDotEnvValidationError = class(EDotEnvException);
-  
-  // Reserved for future use - file not found errors
+  // LoadRequired could not find the file.
   EDotEnvFileNotFound = class(EDotEnvException);
 
-(*
-  Global helper functions for simple/quick usage
-  --------------------------------------------------------------------------
-  These functions provide a simplified API using a global TDotEnv instance.
-  Great for scripts or simple applications where you don't need multiple
-  TDotEnv instances or fine-grained control.
-  
-  Example:
-    uses DotEnv;
-    begin
-      DotEnvLoad;  // Load .env from current directory
-      WriteLn(DotEnvGet('DATABASE_URL'));
-      WriteLn(DotEnvGet('PORT', '3000'));
-    end.
-*)
+// ---- Global helpers: one shared instance for small scripts ----------------
 
-(* Loads a .env file into the global instance. Creates instance if needed.
-   Returns the global TDotEnv for optional further operations. *)
+// Loads into the shared instance and returns a copy of it.
 function DotEnvLoad(const APath: string = '.env'): TDotEnv;
-
-// Gets a value from the global instance. Auto-loads .env if not yet loaded.
+// Loads '.env' first if the shared instance has not been used yet.
 function DotEnvGet(const AKey: string; const ADefault: string = ''): string;
-
-// Sets a value in the global instance. Creates instance if needed.
 procedure DotEnvSet(const AKey, AValue: string);
 
 implementation
 
-(* =========================================================================
-   IMPLEMENTATION SECTION
-   =========================================================================
-   This section contains the actual code for all methods declared above.
-   Private implementation details are hidden from users of this unit.
-   ========================================================================= *)
+uses
+  {$IFDEF MSWINDOWS}Windows,{$ENDIF}
+  {$IFDEF UNIX}BaseUnix,{$ENDIF}
+  Math, StrUtils;
+
+const
+  REDACTED = '[REDACTED]';
+  SOURCE_MEMORY = '(memory)';
+  SOURCE_RUNTIME = '(runtime)';
+  SOURCE_OS = 'OS environment';
+
+  IDENT_START = ['A'..'Z', 'a'..'z', '_'];
+  IDENT_CHARS = IDENT_START + ['0'..'9'];
+
+  // Widest value shown by ToReport before it is cut with '...'.
+  MAX_REPORT_VALUE = 48;
+  // Enough of a malformed line to find it, too little to leak a secret.
+  MAX_ERROR_PREVIEW = 12;
+
+type
+  (* One entry as written in the file: value not yet decoded. Problem is the
+     first syntax error; strict loading raises it, permissive ignores it. *)
+  TRawEntry = record
+    Key: string;        // Empty when the line cannot be used at all
+    Raw: string;
+    Quote: Char;        // '"', '''' or #0 for unquoted
+    Problem: string;
+    ProblemLine: Integer;
+  end;
 
 var
-  (* Global TDotEnv instance for the simple helper functions.
-     Lazily initialized on first use of DotEnvLoad/DotEnvGet/DotEnvSet. *)
   GlobalDotEnv: TDotEnv;
-  
-  (* Tracks whether GlobalDotEnv has been initialized.
-     Prevents re-initialization on each call. *)
-  GlobalDotEnvInitialized: Boolean = False;
+  GlobalDotEnvReady: Boolean = False;
 
-class function TDotEnvSchemaItem.Create(const AKey: string;
-  AValueKind: TDotEnvValueKind): TDotEnvSchemaItem;
+(* ---------------------------------------------------------------------------
+   Small helpers
+   --------------------------------------------------------------------------- *)
+
+procedure AddTo(var AArray: TStringDynArray; const AText: string);
 begin
-  Result.Key := AKey;
-  Result.ValueKind := AValueKind;
+  SetLength(AArray, Length(AArray) + 1);
+  AArray[High(AArray)] := AText;
+end;
+
+// Qualified once here: the Windows unit declares a function of the same name.
+function OSValue(const AKey: string): string;
+begin
+  Result := SysUtils.GetEnvironmentVariable(AKey);
 end;
 
 function IsValidEnvKey(const AKey: string): Boolean;
 var
-  I: Integer;
+  Ch: Char;
 begin
-  Result := False;
-  if AKey = '' then
-    Exit;
-  if not (AKey[1] in ['A'..'Z', 'a'..'z', '_']) then
-    Exit;
-  for I := 2 to Length(AKey) do
-    if not (AKey[I] in ['A'..'Z', 'a'..'z', '0'..'9', '_']) then
-      Exit;
-  Result := True;
+  Result := (AKey <> '') and (AKey[1] in IDENT_START);
+  for Ch in AKey do
+    Result := Result and (Ch in IDENT_CHARS);
 end;
 
-function FindClosingQuote(const AText: string; AQuoteChar: Char): Integer;
-var
-  I: Integer;
-  Escaped: Boolean;
+function TryParseEnvBool(const AText: string; out AValue: Boolean): Boolean;
 begin
-  Result := 0;
-  Escaped := False;
-  for I := 1 to Length(AText) do
-  begin
-    if (AQuoteChar = '"') and Escaped then
-    begin
-      Escaped := False;
-      Continue;
-    end;
-    if (AQuoteChar = '"') and (AText[I] = '\') then
-    begin
-      Escaped := True;
-      Continue;
-    end;
-    if AText[I] = AQuoteChar then
-    begin
-      Result := I;
-      Exit;
-    end;
+  Result := True;
+  case LowerCase(Trim(AText)) of
+    'true', '1', 'yes', 'on':  AValue := True;
+    'false', '0', 'no', 'off': AValue := False;
+  else
+    AValue := False;
+    Result := False;
   end;
 end;
 
-function SerializeEnvValue(const AValue: string): string;
-var
-  I: Integer;
-begin
-  Result := '"';
-  for I := 1 to Length(AValue) do
-    case AValue[I] of
-      '\': Result := Result + '\\';
-      '"': Result := Result + '\"';
-      '$': Result := Result + '\$';
-      #10: Result := Result + '\n';
-      #13: Result := Result + '\r';
-      #9: Result := Result + '\t';
-    else
-      Result := Result + AValue[I];
-    end;
-  Result := Result + '"';
-end;
-
-(* Parses a float using '.' as the decimal separator first, so config files
-   behave the same on every locale, then falls back to the current locale. *)
+// Tries '.' first so a file reads the same everywhere, then the locale.
 function TryParseEnvFloat(const AText: string; out AValue: Double): Boolean;
 var
   Invariant: TFormatSettings;
@@ -687,57 +342,449 @@ begin
             TryStrToFloat(AText, AValue);
 end;
 
+(* ---------------------------------------------------------------------------
+   Redaction - every value that reaches a log or an error passes through here
+   --------------------------------------------------------------------------- *)
+
 function IsSensitiveEnvKey(const AKey: string): Boolean;
+const
+  SENSITIVE_WORDS: array[0..9] of string = (
+    'PASSWORD', 'PASSWD', 'PASSPHRASE', 'SECRET', 'TOKEN', 'CREDENTIAL',
+    'PRIVATE_KEY', 'ACCESS_KEY', 'API_KEY', 'APIKEY');
 var
-  UpperKey: string;
+  UpperKey, Word: string;
 begin
   UpperKey := UpperCase(AKey);
-  Result := (Pos('PASSWORD', UpperKey) > 0) or
-            (Pos('SECRET', UpperKey) > 0) or
-            (Pos('TOKEN', UpperKey) > 0) or
-            (Pos('CREDENTIAL', UpperKey) > 0) or
-            (Pos('PRIVATE_KEY', UpperKey) > 0) or
-            AnsiEndsStr('_API_KEY', UpperKey) or
-            (UpperKey = 'API_KEY');
+  for Word in SENSITIVE_WORDS do
+    if Pos(Word, UpperKey) > 0 then
+      Exit(True);
+  // Too short to match anywhere: COMPASS and BYPASS_CACHE are not secrets.
+  Result := (UpperKey = 'PASS') or AnsiEndsStr('_PASS', UpperKey) or
+            AnsiEndsStr('_PWD', UpperKey);
 end;
 
+(* postgres://user:pass@host/db becomes postgres://[REDACTED]@host/db.
+   Passwords may contain unencoded '/' or '?', so everything up to the last
+   '@' is hidden. Hiding too much is better than hiding too little. *)
+function RedactURLCredentials(const AValue: string): string;
+var
+  Start, Stop, I, AtPos: Integer;
+begin
+  Result := AValue;
+  Start := Pos('://', Result);
+  while Start > 0 do
+  begin
+    Inc(Start, Length('://'));
+    Stop := Pos('://', Result, Start);
+    if Stop = 0 then
+      Stop := Length(Result) + 1;
+
+    AtPos := 0;
+    for I := Start to Stop - 1 do
+      if Result[I] in [' ', #9, #10, #13] then
+        Break
+      else if Result[I] = '@' then
+        AtPos := I;
+
+    if AtPos > 0 then
+    begin
+      Result := Copy(Result, 1, Start - 1) + REDACTED +
+                Copy(Result, AtPos, MaxInt);
+      Inc(Start, Length(REDACTED));
+    end;
+    Start := Pos('://', Result, Start);
+  end;
+end;
+
+function RedactValue(const AKey, AValue: string): string;
+begin
+  if IsSensitiveEnvKey(AKey) then
+    Result := REDACTED
+  else
+    Result := RedactURLCredentials(AValue);
+end;
+
+function ConversionError(const AKey, AKind, AValue: string): EDotEnvParseError;
+begin
+  Result := EDotEnvParseError.CreateFmt('Cannot convert %s to %s: %s',
+    [AKey, AKind, RedactValue(AKey, AValue)]);
+end;
+
+(* ---------------------------------------------------------------------------
+   Reading entries - shared by loading, strict checking and GenerateExample
+   --------------------------------------------------------------------------- *)
+
+// Compared byte by byte: string comparison could convert code pages.
+function WithoutBOM(const AContent: string): string;
+begin
+  if (Length(AContent) >= 3) and (AContent[1] = #$EF) and
+     (AContent[2] = #$BB) and (AContent[3] = #$BF) then
+    Result := Copy(AContent, 4, MaxInt)
+  else
+    Result := AContent;
+end;
+
+function IsBlankOrComment(const ALine: string): Boolean;
+var
+  Text: string;
+begin
+  Text := Trim(ALine);
+  Result := (Text = '') or (Text[1] = '#');
+end;
+
+function WithoutExport(const ALine: string): string;
+begin
+  if AnsiStartsStr('export ', ALine) or AnsiStartsStr('export'#9, ALine) then
+    Result := TrimLeft(Copy(ALine, Length('export ') + 1, MaxInt))
+  else
+    Result := ALine;
+end;
+
+// A '#' starts a comment only after whitespace: abc#123 is a whole value.
+function WithoutComment(const AValue: string): string;
+var
+  I: Integer;
+begin
+  Result := AValue;
+  for I := 2 to Length(AValue) do
+    if (AValue[I] = '#') and (AValue[I - 1] in [' ', #9]) then
+    begin
+      Result := Copy(AValue, 1, I - 1);
+      Break;
+    end;
+  Result := Trim(Result);
+end;
+
+// Position of the closing quote, or 0. Only double quotes support escapes.
+function FindClosingQuote(const AText: string; AQuote: Char): Integer;
+var
+  I: Integer;
+begin
+  I := 1;
+  while I <= Length(AText) do
+  begin
+    if AText[I] = AQuote then
+      Exit(I);
+    if (AQuote = '"') and (AText[I] = '\') then
+      Inc(I);  // Skip the escaped character
+    Inc(I);
+  end;
+  Result := 0;
+end;
+
+function Preview(const AText: string): string;
+begin
+  Result := Trim(AText);
+  if Length(Result) > MAX_ERROR_PREVIEW then
+    Result := Copy(Result, 1, MAX_ERROR_PREVIEW) + '...';
+end;
+
+procedure SetProblem(var AEntry: TRawEntry; ALine: Integer;
+  const AProblem: string);
+begin
+  if AEntry.Problem <> '' then
+    Exit;  // Keep the first one
+  AEntry.Problem := AProblem;
+  AEntry.ProblemLine := ALine;
+end;
+
+// Reads the entry starting at AIndex and moves AIndex to the line after it.
+procedure ReadEntry(ALines: TStrings; var AIndex: Integer;
+  out AEntry: TRawEntry);
+var
+  Line, Text, Trailing: string;
+  FirstLine, EqPos, ClosePos: Integer;
+begin
+  AEntry := Default(TRawEntry);
+  Line := WithoutExport(TrimLeft(ALines[AIndex]));
+  Inc(AIndex);
+  FirstLine := AIndex;  // Line numbers shown to people start at 1
+
+  EqPos := Pos('=', Line);
+  if EqPos = 0 then
+  begin
+    SetProblem(AEntry, FirstLine, Format(
+      'invalid entry "%s": expected KEY=value', [Preview(Line)]));
+    Exit;
+  end;
+
+  AEntry.Key := Trim(Copy(Line, 1, EqPos - 1));
+  if not IsValidEnvKey(AEntry.Key) then
+    SetProblem(AEntry, FirstLine, Format(
+      'invalid key "%s": use letters, digits and underscores; ' +
+      'the first character cannot be a digit', [Preview(AEntry.Key)]));
+  if AEntry.Key = '' then
+    Exit;  // Unusable, so do not let a quote swallow the lines below
+
+  Line := Copy(Line, EqPos + 1, MaxInt);
+  Text := TrimLeft(Line);
+  if (Text = '') or not (Text[1] in ['"', '''']) then
+  begin
+    AEntry.Raw := WithoutComment(Line);  // Untrimmed: whitespace matters here
+    Exit;
+  end;
+
+  AEntry.Quote := Text[1];
+  Text := Copy(Text, 2, MaxInt);
+  ClosePos := FindClosingQuote(Text, AEntry.Quote);
+  while (ClosePos = 0) and (AIndex < ALines.Count) do
+  begin
+    AEntry.Raw := AEntry.Raw + Text + #10;
+    Text := ALines[AIndex];
+    Inc(AIndex);
+    ClosePos := FindClosingQuote(Text, AEntry.Quote);
+  end;
+
+  if ClosePos = 0 then
+  begin
+    AEntry.Raw := AEntry.Raw + Text;  // Permissive: everything up to the end
+    SetProblem(AEntry, FirstLine, Format(
+      'invalid value for key "%s": unterminated %s-quoted value',
+      [AEntry.Key, IfThen(AEntry.Quote = '"', 'double', 'single')]));
+    Exit;
+  end;
+
+  AEntry.Raw := AEntry.Raw + Copy(Text, 1, ClosePos - 1);
+  Trailing := Trim(Copy(Text, ClosePos + 1, MaxInt));
+  if (Trailing <> '') and (Trailing[1] <> '#') then
+    SetProblem(AEntry, AIndex, Format(
+      'invalid value for key "%s": unexpected text after the closing quote',
+      [AEntry.Key]));
+end;
+
+procedure CheckSyntax(ALines: TStrings; const APath: string);
+var
+  Entry: TRawEntry;
+  I: Integer;
+begin
+  I := 0;
+  while I < ALines.Count do
+    if IsBlankOrComment(ALines[I]) then
+      Inc(I)
+    else
+    begin
+      ReadEntry(ALines, I, Entry);
+      if Entry.Problem <> '' then
+        raise EDotEnvParseError.CreateFmt('%s:%d: %s',
+          [APath, Entry.ProblemLine, Entry.Problem]);
+    end;
+end;
+
+(* ---------------------------------------------------------------------------
+   Decoding values
+   --------------------------------------------------------------------------- *)
+
+// Position of the '}' that closes a '${' ending just before AStart, or 0.
+function FindClosingBrace(const AText: string; AStart: Integer): Integer;
+var
+  I, Depth: Integer;
+begin
+  Depth := 1;
+  for I := AStart to Length(AText) do
+    if (AText[I] = '{') and (AText[I - 1] = '$') then
+      Inc(Depth)
+    else if AText[I] = '}' then
+    begin
+      Dec(Depth);
+      if Depth = 0 then
+        Exit(I);
+    end;
+  Result := 0;
+end;
+
+(* Reads $NAME, ${NAME} or ${NAME:-fallback} at AIndex and moves past it.
+   Returns False, leaving AIndex alone, for a plain dollar sign such as the
+   one in $100. *)
+function ReadReference(const AText: string; var AIndex: Integer;
+  out AName, AFallback: string): Boolean;
+var
+  First, Last, Separator: Integer;
+begin
+  AName := '';
+  AFallback := '';
+  First := AIndex + 1;
+  if First > Length(AText) then
+    Exit(False);
+
+  if AText[First] = '{' then
+  begin
+    Last := FindClosingBrace(AText, First + 1);
+    if Last = 0 then
+      Exit(False);
+    AName := Copy(AText, First + 1, Last - First - 1);
+    AIndex := Last + 1;
+
+    Separator := Pos(':-', AName);
+    if Separator > 0 then
+    begin
+      AFallback := Copy(AName, Separator + Length(':-'), MaxInt);
+      SetLength(AName, Separator - 1);
+    end;
+    Exit(True);
+  end;
+
+  if not (AText[First] in IDENT_START) then
+    Exit(False);
+  Last := First;
+  while (Last <= Length(AText)) and (AText[Last] in IDENT_CHARS) do
+    Inc(Last);
+  AName := Copy(AText, First, Last - First);
+  AIndex := Last;
+  Result := True;
+end;
+
+function Unescape(AChar: Char): string;
+begin
+  case AChar of
+    'n': Result := #10;
+    'r': Result := #13;
+    't': Result := #9;
+    '\', '"', '''', '$': Result := AChar;
+  else
+    Result := '\' + AChar;  // Unknown escape: keep it as written
+  end;
+end;
+
+// Inverse of decoding a double-quoted value; used by Save.
+function QuoteValue(const AValue: string): string;
+var
+  Ch: Char;
+begin
+  Result := '"';
+  for Ch in AValue do
+    case Ch of
+      #10: Result := Result + '\n';
+      #13: Result := Result + '\r';
+      #9:  Result := Result + '\t';
+      '\', '"', '$': Result := Result + '\' + Ch;
+    else
+      Result := Result + Ch;
+    end;
+  Result := Result + '"';
+end;
+
+(* ---------------------------------------------------------------------------
+   Writing files
+   --------------------------------------------------------------------------- *)
+
+{$IF defined(MSWINDOWS)}
 function ReplaceFileFromTemp(const ATempPath, ADestPath: string): Boolean;
-{$IFDEF UNIX}
+begin
+  Result := MoveFileEx(PChar(ATempPath), PChar(ADestPath),
+    MOVEFILE_REPLACE_EXISTING);
+end;
+{$ELSEIF defined(UNIX)}
+function ReplaceFileFromTemp(const ATempPath, ADestPath: string): Boolean;
 var
   Info: Stat;
-{$ENDIF}
 begin
-  {$IFDEF UNIX}
   // Keep the destination's permissions (e.g. 0600 on a secrets file).
   if fpStat(PChar(ADestPath), Info) = 0 then
     fpChmod(PChar(ATempPath), Info.st_mode and &7777);
-  {$ENDIF}
-  {$IFDEF MSWINDOWS}
-  Result := MoveFileEx(PChar(ATempPath), PChar(ADestPath),
-    MOVEFILE_REPLACE_EXISTING);
-  {$ELSE}
-    {$IFDEF UNIX}
-    Result := fpRename(PChar(ATempPath), PChar(ADestPath)) = 0;
-    {$ELSE}
-    if FileExists(ADestPath) and not SysUtils.DeleteFile(ADestPath) then
-      Exit(False);
-    Result := RenameFile(ATempPath, ADestPath);
-    {$ENDIF}
-  {$ENDIF}
+  Result := fpRename(PChar(ATempPath), PChar(ADestPath)) = 0;
+end;
+{$ELSE}
+function ReplaceFileFromTemp(const ATempPath, ADestPath: string): Boolean;
+begin
+  if FileExists(ADestPath) and not SysUtils.DeleteFile(ADestPath) then
+    Exit(False);
+  Result := RenameFile(ATempPath, ADestPath);
+end;
+{$ENDIF}
+
+(* Writes a temporary file beside the destination, then renames it over the
+   destination, so readers never see a half-written file. *)
+procedure SaveAtomically(ALines: TStrings; const APath: string);
+var
+  FullPath, TempPath: string;
+begin
+  FullPath := ExpandFileName(APath);
+  TempPath := FullPath + '.tmp';
+  try
+    // Start fresh: an existing file would pass on its permissions.
+    if FileExists(TempPath) and not SysUtils.DeleteFile(TempPath) then
+      raise EDotEnvException.CreateFmt(
+        'Unable to remove stale temporary file "%s"', [TempPath]);
+    ALines.SaveToFile(TempPath);
+    if not ReplaceFileFromTemp(TempPath, FullPath) then
+      raise EDotEnvException.CreateFmt('Unable to replace "%s"', [FullPath]);
+  except
+    SysUtils.DeleteFile(TempPath);
+    raise;
+  end;
 end;
 
-(* =========================================================================
-   TDotEnvOptions Implementation
-   ========================================================================= *)
+(* ---------------------------------------------------------------------------
+   Report layout
+   --------------------------------------------------------------------------- *)
+
+// UTF-8 continuation bytes belong to the previous character.
+function StartsCharacter(AByte: Char): Boolean;
+begin
+  Result := (Ord(AByte) and $C0) <> $80;
+end;
+
+// Characters, not bytes.
+function DisplayWidth(const AText: string): Integer;
+var
+  Ch: Char;
+begin
+  Result := 0;
+  for Ch in AText do
+    if StartsCharacter(Ch) then
+      Inc(Result);
+end;
+
+// The first AWidth characters, never cutting one in half.
+function FirstCharacters(const AText: string; AWidth: Integer): string;
+var
+  I, Width: Integer;
+begin
+  Width := 0;
+  for I := 1 to Length(AText) do
+    if StartsCharacter(AText[I]) then
+    begin
+      if Width = AWidth then
+        Exit(Copy(AText, 1, I - 1));
+      Inc(Width);
+    end;
+  Result := AText;
+end;
+
+function PadRight(const AText: string; AWidth: Integer): string;
+begin
+  Result := AText + StringOfChar(' ', AWidth - DisplayWidth(AText));
+end;
+
+// One line of at most MAX_REPORT_VALUE columns.
+function ReportValue(const AKey, AValue: string): string;
+begin
+  if AValue = '' then
+    Exit('(empty)');
+  Result := StringsReplace(RedactValue(AKey, AValue),
+    [#13#10, #10, #13, #9], ['\n', '\n', '\r', '\t'], [rfReplaceAll]);
+  if DisplayWidth(Result) > MAX_REPORT_VALUE then
+    Result := FirstCharacters(Result, MAX_REPORT_VALUE - 3) + '...';
+end;
+
+function Plural(ACount: Integer; const ANoun: string): string;
+begin
+  Result := IntToStr(ACount) + ' ' + ANoun + IfThen(ACount = 1, '', 's');
+end;
+
+(* ---------------------------------------------------------------------------
+   TDotEnvSchemaItem, TDotEnvOptions
+   --------------------------------------------------------------------------- *)
+
+class function TDotEnvSchemaItem.Create(const AKey: string;
+  AValueKind: TDotEnvValueKind): TDotEnvSchemaItem;
+begin
+  Result.Key := AKey;
+  Result.ValueKind := AValueKind;
+end;
 
 class function TDotEnvOptions.Default: TDotEnvOptions;
 begin
-  (* Set sensible defaults that work for most use cases:
-     - Don't override system env vars (safer for production)
-     - Enable variable interpolation (most users expect this)
-     - Keep the reserved encoding field at its documented default
-     - Quiet mode (no debug output)
-     - No key prefix (load keys as-is) *)
   Result.Override := False;
   Result.Interpolate := True;
   Result.Encoding := 'UTF-8';
@@ -745,79 +792,53 @@ begin
   Result.Prefix := '';
 end;
 
-(* =========================================================================
-   TDotEnvValues Implementation
-   -------------------------------------------------------------------------
-   This is an internal data structure - a simple dynamic array-based map.
-   It's optimized for small to medium numbers of keys (typical .env files).
-   ========================================================================= *)
+(* ---------------------------------------------------------------------------
+   TDotEnvValues
+   --------------------------------------------------------------------------- *)
 
 procedure TDotEnvValues.Init;
 begin
-  // Start with empty array - will grow on first Add
-  SetLength(FItems, 0);
+  FItems := nil;
   FCount := 0;
 end;
 
-procedure TDotEnvValues.Grow;
-var
-  NewCapacity: Integer;
-begin
-  (* Double the capacity each time we run out of space.
-     This gives amortized O(1) insertion time.
-     Start with 16 slots - enough for most .env files. *)
-  if Length(FItems) = 0 then
-    NewCapacity := 16
-  else
-    NewCapacity := Length(FItems) * 2;
-  SetLength(FItems, NewCapacity);
-end;
-
-procedure TDotEnvValues.Add(const AKey, AValue: string);
+procedure TDotEnvValues.Add(const AKey, AValue: string; const ASource: string);
 var
   Idx: Integer;
 begin
-  (* First check if key already exists - update if so.
-     This handles the case where later .env files override earlier ones,
-     or where the same key appears multiple times in a file. *)
   Idx := Find(AKey);
-  if Idx >= 0 then
+  if Idx < 0 then
   begin
-    FItems[Idx].Value := AValue;
-    Exit;
+    Idx := FCount;
+    Inc(FCount);
   end;
-  
-  if FCount >= Length(FItems) then
-    Grow;
-    
-  FItems[FCount].Key := AKey;
-  FItems[FCount].Value := AValue;
-  Inc(FCount);
+
+  (* Dynamic arrays are shared when a record is copied. SetLength gives this
+     copy its own array, so changing it cannot change the original. *)
+  if FCount > Length(FItems) then
+    SetLength(FItems, FCount * 2)
+  else
+    SetLength(FItems, Length(FItems));
+
+  FItems[Idx].Key := AKey;
+  FItems[Idx].Value := AValue;
+  FItems[Idx].Source := ASource;
 end;
 
 function TDotEnvValues.Find(const AKey: string): Integer;
 var
   I: Integer;
 begin
-  (* Linear search through all stored items.
-     Returns index if found, -1 if not found.
-     O(n) complexity - fine for typical .env file sizes (<100 keys). *)
-  Result := -1;
   for I := 0 to FCount - 1 do
-  begin
     if FItems[I].Key = AKey then
-    begin
-      Result := I;
-      Exit;
-    end;
-  end;
+      Exit(I);
+  Result := -1;
 end;
 
 function TDotEnvValues.Get(const AKey: string; const ADefault: string): string;
 var
   Idx: Integer;
 begin
-  // Simple wrapper around Find that returns the value or a default
   Idx := Find(AKey);
   if Idx >= 0 then
     Result := FItems[Idx].Value
@@ -827,9 +848,7 @@ end;
 
 procedure TDotEnvValues.Clear;
 begin
-  // Reset to empty state - releases memory held by dynamic array
-  SetLength(FItems, 0);
-  FCount := 0;
+  Init;
 end;
 
 function TDotEnvValues.Count: Integer;
@@ -839,1417 +858,670 @@ end;
 
 function TDotEnvValues.GetPair(AIndex: Integer): TDotEnvPair;
 begin
-  (* Safe accessor with bounds checking.
-     Returns empty pair if index is out of bounds. *)
   if (AIndex >= 0) and (AIndex < FCount) then
     Result := FItems[AIndex]
   else
-  begin
-    Result.Key := '';
-    Result.Value := '';
-  end;
+    Result := Default(TDotEnvPair);
 end;
 
-(* =========================================================================
-   TDotEnv Implementation
-   -------------------------------------------------------------------------
-   This is the main implementation section containing all the parsing logic,
-   value retrieval, and utility methods.
-   ========================================================================= *)
+(* ---------------------------------------------------------------------------
+   TDotEnv - creating
+   --------------------------------------------------------------------------- *)
 
 class function TDotEnv.Create: TDotEnv;
 begin
-  (* Initialize all fields to sensible defaults.
-     Note: Advanced records don't have automatic initialization,
-     so we must explicitly set up all fields. *)
+  Result := CreateWithOptions(TDotEnvOptions.Default);
+end;
+
+class function TDotEnv.CreateWithOptions(
+  const AOptions: TDotEnvOptions): TDotEnv;
+begin
+  // Records are not initialised automatically, so set every field.
   Result.FValues.Init;
-  Result.FOptions := TDotEnvOptions.Default;
-  Result.FLoaded := False;
-  SetLength(Result.FLoadedFiles, 0);
-end;
-
-class function TDotEnv.CreateWithOptions(const AOptions: TDotEnvOptions): TDotEnv;
-begin
-  // Create with defaults, then apply custom options
-  Result := TDotEnv.Create;
   Result.FOptions := AOptions;
+  Result.FLoaded := False;
+  Result.FLoadedFiles := nil;
+  Result.FShadowedKeys := nil;
 end;
 
-(*
-  DetectQuote - Determines if a value is quoted and extracts the content
-  -------------------------------------------------------------------------
-  Given a raw value string (everything after the = sign), this method:
-  1. Checks if the value starts with a quote character (" or ')
-  2. If quoted: sets AQuoteChar and returns value with opening quote removed
-  3. If unquoted: sets AQuoteChar to #0 and returns the trimmed value
-  
-  The closing quote is handled later by ParseValue or ParseMultiLine.
-*)
-function TDotEnv.DetectQuote(const AValue: string; out AQuoteChar: Char): string;
-var
-  Trimmed: string;
+procedure TDotEnv.Log(const AMessage: string);
 begin
-  // Remove leading whitespace to find the actual start of the value
-  Trimmed := TrimLeft(AValue);
-  AQuoteChar := #0;  // Default: unquoted
-  
-  // Handle empty values
-  if Length(Trimmed) = 0 then
-  begin
-    Result := '';
-    Exit;
-  end;
-  
-  // Check for quote characters at the start
-  if (Trimmed[1] = '"') or (Trimmed[1] = '''') then
-  begin
-    AQuoteChar := Trimmed[1];  // Remember which quote type
-    // Return everything after the opening quote
-    Result := Copy(Trimmed, 2, Length(Trimmed) - 1);
-  end
-  else
-    Result := Trimmed;  // Unquoted - return as-is
+  if FOptions.Verbose then
+    WriteLn('DotEnv: ', AMessage);
 end;
 
-(*
-  ParseValue - Processes a raw value string based on its quote type
-  -------------------------------------------------------------------------
-  This method handles three cases:
-  
-  1. UNQUOTED (AQuoteChar = #0):
-     - Strips inline comments (everything after #)
-     - Trims trailing whitespace
-     - Example: "value # comment" becomes "value"
-  
-  2. DOUBLE-QUOTED (AQuoteChar = '"'):
-     - Processes escape sequences: \n, \r, \t, \\, \", \'
-     - Stops at closing quote
-     - Example: "hello\nworld" becomes "hello<newline>world"
-  
-  3. SINGLE-QUOTED (AQuoteChar = ''''):
-     - Returns literal content (no escape processing)
-     - Stops at closing quote
-     - Example: 'hello\nworld' stays as "hello\nworld"
-*)
-function TDotEnv.ParseValue(const ARawValue: string; AQuoteChar: Char): string;
+(* ---------------------------------------------------------------------------
+   TDotEnv - loading
+   --------------------------------------------------------------------------- *)
+
+procedure TDotEnv.ParseLines(ALines: TStrings; const ASource: string;
+  AFromFile: Boolean);
 var
+  Entry: TRawEntry;
+  Key, Value: string;
   I: Integer;
-  InEscape: Boolean;  // True when previous char was backslash
-  Ch: Char;
-begin
-  Result := '';
-  
-  // CASE 1: Unquoted value - just strip comments and trim
-  if AQuoteChar = #0 then
-  begin
-    I := Pos('#', ARawValue);  // Find inline comment
-    if I > 0 then
-      Result := TrimRight(Copy(ARawValue, 1, I - 1))
-    else
-      Result := TrimRight(ARawValue);
-    Exit;
-  end;
-  
-  // CASE 2 & 3: Quoted values - process character by character
-  InEscape := False;
-  for I := 1 to Length(ARawValue) do
-  begin
-    Ch := ARawValue[I];
-    
-    if InEscape then
-    begin
-      // Previous char was backslash - process escape sequence
-      case Ch of
-        'n': Result := Result + #10;   // Newline
-        'r': Result := Result + #13;   // Carriage return
-        't': Result := Result + #9;    // Tab
-        '\': Result := Result + '\';   // Literal backslash
-        '"': Result := Result + '"';   // Literal double quote
-        '''': Result := Result + ''''; // Literal single quote
-      else
-        // Unknown escape - keep both backslash and char
-        Result := Result + '\' + Ch;
-      end;
-      InEscape := False;
-    end
-    else if (Ch = '\') and (AQuoteChar = '"') then
-      // Start escape sequence (only for double quotes)
-      InEscape := True
-    else if Ch = AQuoteChar then
-      // Found closing quote - stop processing
-      Break
-    else
-      // Regular character - add to result
-      Result := Result + Ch;
-  end;
-end;
-
-(*
-  ParseMultiLine - Handles values that span multiple lines
-  -------------------------------------------------------------------------
-  This is called when we detect a quoted value where the opening quote
-  is found but the closing quote is not on the same line.
-  
-  Example .env file:
-    PRIVATE_KEY="-----BEGIN RSA KEY-----
-    MIIEpAIBAAKCAQEA...
-    -----END RSA KEY-----"
-  
-  The method continues reading lines and appending them (with newlines)
-  until it finds a line containing the closing quote character.
-  
-  Parameters:
-    ALines: The full file content as a TStringList
-    AIndex: Current line index (modified to point to last line read)
-    AStartValue: Content from first line after opening quote
-    AQuoteChar: The quote character to look for (' or ")
-*)
-function TDotEnv.ParseMultiLine(const ALines: TStringList; var AIndex: Integer;
-  const AStartValue: string; AQuoteChar: Char): string;
-var
-  Line: string;
-  EndPos: Integer;
-begin
-  // Keep the raw quoted content intact until the closing quote is found, then
-  // let ParseValue apply the same escape rules used for single-line values.
-  Result := AStartValue;
-  
-  // Keep reading lines until we find closing quote or EOF
-  while AIndex < ALines.Count - 1 do
-  begin
-    Inc(AIndex);
-    Line := ALines[AIndex];
-    
-    // Ignore escaped double quotes while looking for the real closing quote.
-    EndPos := FindClosingQuote(Line, AQuoteChar);
-    if EndPos > 0 then
-    begin
-      // Include the closing quote so ParseValue stops at the correct position.
-      Result := Result + #10 + Copy(Line, 1, EndPos);
-      Result := ParseValue(Result, AQuoteChar);
-      Exit;
-    end
-    else
-      // No closing quote - append entire line and continue
-      Result := Result + #10 + Line;
-  end;
-  // Permissive Load callers retain the content through EOF. LoadRequired
-  // rejects this case during ValidateFileSyntax before parsing begins.
-  Result := ParseValue(Result, AQuoteChar);
-end;
-
-(*
-  ExpandVariable - Resolves a variable name to its value
-  -------------------------------------------------------------------------
-  This is a helper for InterpolateValue. Given a variable name, it looks
-  up the value in this order:
-  
-  1. First check values we've already loaded (allows referencing
-     variables defined earlier in the same .env file)
-  2. Then check system environment variables
-  
-  Returns empty string if variable is not found in either place.
-*)
-function TDotEnv.ExpandVariable(const AVarName: string): string;
-var
-  Idx: Integer;
-begin
-  // Never query the OS with an empty name. On Windows, Free Pascal may return
-  // a hidden drive-current-directory entry such as "::=::\" for ${}.
-  if AVarName = '' then
-    Exit('');
-
-  (* First check our loaded values - allows ${VAR} to reference
-     variables defined earlier in the same .env file. With a Prefix, those
-     earlier keys are stored prefixed, so try that name first. *)
-  Idx := -1;
-  if FOptions.Prefix <> '' then
-    Idx := FValues.Find(FOptions.Prefix + AVarName);
-  if Idx < 0 then
-    Idx := FValues.Find(AVarName);
-  if Idx >= 0 then
-    Result := FValues.GetPair(Idx).Value
-  else
-    // Not found locally - check system environment
-    Result := SysUtils.GetEnvironmentVariable(AVarName);
-end;
-
-(*
-  InterpolateValue - Replaces ${VAR} and $VAR with their values
-  -------------------------------------------------------------------------
-  This method scans a value string for variable references and replaces
-  them with their resolved values. Two syntaxes are supported:
-  
-  1. ${VAR} - Brace syntax (recommended, unambiguous)
-     Example: "Hello ${NAME}!" with NAME=World becomes "Hello World!"
-  
-  2. $VAR - Simple syntax (ends at first non-identifier char)
-     Example: "Path: $HOME/docs" with HOME=/users/me becomes "Path: /users/me/docs"
-     Valid identifier chars: A-Z, a-z, 0-9, underscore
-  
-  If FOptions.Interpolate is False, returns the value unchanged.
-  
-  IMPLEMENTATION NOTES:
-  - Processes string character by character
-  - When $ is found, determines which syntax and extracts variable name
-  - Uses ExpandVariable to get the replacement value
-  - Handles edge cases like $$ or invalid syntax by passing through literally
-*)
-function TDotEnv.InterpolateValue(const AValue: string): string;
-var
-  I, J, VarStart: Integer;
-  VarName: string;
-  Ch: Char;
-begin
-  // Interpolation disabled: only unescape \$ so Save() output round-trips.
-  if not FOptions.Interpolate then
-  begin
-    Result := StringReplace(AValue, '\$', '$', [rfReplaceAll]);
-    Exit;
-  end;
-
-  Result := '';
-  I := 1;
-  
-  // Process each character
-  while I <= Length(AValue) do
-  begin
-    Ch := AValue[I];
-
-    // A backslash before $ represents a literal dollar sign. Save() uses
-    // this form so values containing interpolation-like text round-trip.
-    if (Ch = '\') and (I < Length(AValue)) and (AValue[I + 1] = '$') then
-    begin
-      Result := Result + '$';
-      Inc(I, 2);
-      Continue;
-    end;
-    
-    if Ch = '$' then
-    begin
-      // Found potential variable reference
-      if (I < Length(AValue)) and (AValue[I + 1] = '{') then
-      begin
-        // ${VAR} syntax
-        VarStart := I + 2;
-        J := VarStart;
-        while (J <= Length(AValue)) and (AValue[J] <> '}') do
-          Inc(J);
-          
-        if J <= Length(AValue) then
-        begin
-          VarName := Copy(AValue, VarStart, J - VarStart);
-          Result := Result + ExpandVariable(VarName);
-          I := J + 1;
-          Continue;
-        end;
-      end
-      else if I < Length(AValue) then
-      begin
-        // $VAR syntax
-        VarStart := I + 1;
-        J := VarStart;
-        while (J <= Length(AValue)) and 
-              (AValue[J] in ['A'..'Z', 'a'..'z', '0'..'9', '_']) do
-          Inc(J);
-          
-        if J > VarStart then
-        begin
-          VarName := Copy(AValue, VarStart, J - VarStart);
-          Result := Result + ExpandVariable(VarName);
-          I := J;
-          Continue;
-        end;
-      end;
-    end;
-    
-    Result := Result + Ch;
-    Inc(I);
-  end;
-end;
-
-(*
-  ParseLines - Parses KEY=value entries shared by Load and LoadFromString
-  -------------------------------------------------------------------------
-  Handles comments, the export prefix, quoted and multi-line values,
-  interpolation and key prefixing. When AFromFile is True, keys already set
-  in the OS environment are skipped unless Override is enabled, and Verbose
-  output is printed.
-*)
-procedure TDotEnv.ParseLines(const ALines: TStringList; AFromFile: Boolean);
-var
-  I, EqPos: Integer;
-  Key, Value, RawValue, TrimmedLine: string;
-  QuoteChar: Char;
 begin
   I := 0;
   while I < ALines.Count do
   begin
-    TrimmedLine := Trim(ALines[I]);
-    Inc(I);
-
-    // Skip empty lines and full-line comments
-    if (TrimmedLine = '') or (TrimmedLine[1] = '#') then
-      Continue;
-
-    // Handle shell-compatible 'export' prefix
-    if AnsiStartsStr('export ', TrimmedLine) then
-      TrimmedLine := Trim(Copy(TrimmedLine, 8, Length(TrimmedLine)));
-
-    // Lines without '=' or with an empty key are ignored
-    EqPos := Pos('=', TrimmedLine);
-    if EqPos = 0 then
-      Continue;
-    Key := Trim(Copy(TrimmedLine, 1, EqPos - 1));
-    if Key = '' then
-      Continue;
-
-    if FOptions.Prefix <> '' then
-      Key := FOptions.Prefix + Key;
-
-    RawValue := Copy(TrimmedLine, EqPos + 1, Length(TrimmedLine));
-    RawValue := DetectQuote(RawValue, QuoteChar);
-
-    // Quoted with no closing quote on this line: read following lines.
-    // ParseMultiLine takes the index of the current line and advances it.
-    if (QuoteChar <> #0) and (FindClosingQuote(RawValue, QuoteChar) = 0) then
+    if IsBlankOrComment(ALines[I]) then
     begin
-      Dec(I);
-      Value := ParseMultiLine(ALines, I, RawValue, QuoteChar);
       Inc(I);
-    end
-    else
-      Value := ParseValue(RawValue, QuoteChar);
-
-    // Single quotes are literal; other forms support interpolation.
-    if QuoteChar <> '''' then
-      Value := InterpolateValue(Value);
-
-    // Don't shadow existing OS environment variables unless asked to
-    if AFromFile and not FOptions.Override and
-       (SysUtils.GetEnvironmentVariable(Key) <> '') then
       Continue;
-
-    FValues.Add(Key, Value);
-
-    if AFromFile and FOptions.Verbose then
-    begin
-      if IsSensitiveEnvKey(Key) then
-        WriteLn('DotEnv: Loaded ', Key, '=[REDACTED]')
-      else
-        WriteLn('DotEnv: Loaded ', Key, '=', Value);
     end;
+
+    ReadEntry(ALines, I, Entry);
+    if Entry.Key = '' then
+      Continue;
+    Key := FOptions.Prefix + Entry.Key;
+
+    if AFromFile and not FOptions.Override and (OSValue(Key) <> '') then
+    begin
+      AddTo(FShadowedKeys, Key);
+      Log('Skipped ' + Key + ' (already set in the OS environment)');
+      Continue;
+    end;
+
+    Value := DecodeValue(Entry.Raw, Entry.Quote);
+    FValues.Add(Key, Value, ASource);
+    if AFromFile then
+      Log('Loaded ' + Key + '=' + RedactValue(Key, Value));
   end;
+  FLoaded := True;
 end;
 
-procedure TDotEnv.ValidateFileSyntax(const AFullPath: string);
+(* Escapes and references are handled in one pass: decoding "\\$VAR" in two
+   passes would mistake the decoded backslash for the start of a \$ escape. *)
+function TDotEnv.DecodeValue(const ARaw: string; AQuote: Char): string;
+var
+  I: Integer;
+  Name, Fallback, Value: string;
+begin
+  if AQuote = '''' then
+    Exit(ARaw);  // Single quotes are literal
+
+  Result := '';
+  I := 1;
+  while I <= Length(ARaw) do
+    if (ARaw[I] = '\') and (I < Length(ARaw)) and
+       ((AQuote = '"') or (ARaw[I + 1] = '$')) then
+    begin
+      Result := Result + Unescape(ARaw[I + 1]);
+      Inc(I, 2);
+    end
+    else if FOptions.Interpolate and (ARaw[I] = '$') and
+            ReadReference(ARaw, I, Name, Fallback) then
+    begin
+      Value := ExpandVariable(Name);
+      if Value = '' then
+        Value := DecodeValue(Fallback, AQuote);  // May hold references too
+      Result := Result + Value;
+    end
+    else
+    begin
+      Result := Result + ARaw[I];
+      Inc(I);
+    end;
+end;
+
+function TDotEnv.ExpandVariable(const AName: string): string;
+var
+  Idx: Integer;
+begin
+  // Windows can return a hidden "::=::\" entry for an empty name.
+  if AName = '' then
+    Exit('');
+
+  // Keys from this source are stored prefixed, so try that name first.
+  Idx := FValues.Find(FOptions.Prefix + AName);
+  if Idx < 0 then
+    Idx := FValues.Find(AName);
+  if Idx >= 0 then
+    Result := FValues.GetPair(Idx).Value
+  else
+    Result := OSValue(AName);
+end;
+
+procedure TDotEnv.LoadFile(const APath: string; AStrict: Boolean);
 var
   Lines: TStringList;
-  I, StartLine, EqPos, ClosePos: Integer;
-  Line, Key, RawValue, Content, Trailing: string;
-  QuoteChar: Char;
-  Closed: Boolean;
+  Source: string;
 begin
   Lines := TStringList.Create;
   try
     try
-      Lines.LoadFromFile(AFullPath);
+      Lines.LoadFromFile(APath);
     except
       on E: Exception do
         raise EDotEnvException.CreateFmt('Unable to read dotenv file "%s": %s',
-          [AFullPath, E.Message]);
+          [APath, E.Message]);
     end;
 
-    I := 0;
-    while I < Lines.Count do
-    begin
-      Line := Trim(Lines[I]);
-      if (Line = '') or (Line[1] = '#') then
-      begin
-        Inc(I);
-        Continue;
-      end;
-
-      StartLine := I + 1;
-      if AnsiStartsStr('export ', Line) then
-        Line := Trim(Copy(Line, 8, Length(Line)));
-
-      EqPos := Pos('=', Line);
-      if EqPos = 0 then
-        raise EDotEnvParseError.CreateFmt(
-          '%s:%d: invalid entry "%s": expected KEY=value',
-          [AFullPath, StartLine, Line]);
-
-      Key := Trim(Copy(Line, 1, EqPos - 1));
-      if not IsValidEnvKey(Key) then
-        raise EDotEnvParseError.CreateFmt(
-          '%s:%d: invalid key "%s": use letters, digits and underscores; the first character cannot be a digit',
-          [AFullPath, StartLine, Key]);
-
-      RawValue := TrimLeft(Copy(Line, EqPos + 1, Length(Line)));
-      if (RawValue = '') or not (RawValue[1] in ['"', '''']) then
-      begin
-        Inc(I);
-        Continue;
-      end;
-
-      QuoteChar := RawValue[1];
-      Content := Copy(RawValue, 2, Length(RawValue) - 1);
-      ClosePos := FindClosingQuote(Content, QuoteChar);
-      Closed := ClosePos > 0;
-
-      while not Closed and (I < Lines.Count - 1) do
-      begin
-        Inc(I);
-        Content := Lines[I];
-        ClosePos := FindClosingQuote(Content, QuoteChar);
-        Closed := ClosePos > 0;
-      end;
-
-      if not Closed then
-        raise EDotEnvParseError.CreateFmt(
-          '%s:%d: invalid value for key "%s": unterminated %s-quoted value',
-          [AFullPath, StartLine, Key,
-           IfThen(QuoteChar = '"', 'double', 'single')]);
-
-      Trailing := Trim(Copy(Content, ClosePos + 1, Length(Content)));
-      if (Trailing <> '') and (Trailing[1] <> '#') then
-        raise EDotEnvParseError.CreateFmt(
-          '%s:%d: invalid value for key "%s": unexpected text after the closing quote',
-          [AFullPath, I + 1, Key]);
-
-      Inc(I);
-    end;
+    if AStrict then
+      CheckSyntax(Lines, APath);
+    Source := ExtractRelativePath(
+      IncludeTrailingPathDelimiter(GetCurrentDir), ExpandFileName(APath));
+    ParseLines(Lines, Source, True);
+    AddTo(FLoadedFiles, APath);
   finally
     Lines.Free;
   end;
 end;
 
-(*
-  Load - Loads environment variables from a .env file
-  -------------------------------------------------------------------------
-  This is the main entry point for loading configuration. It:
-  1. Checks if file exists (silently returns False if not)
-  2. Reads all lines from the file
-  3. Parses each line, handling comments, quotes, multi-line values
-  4. Applies variable interpolation
-  5. Stores values in FValues
-  6. Tracks the file in FLoadedFiles
-  
-  Parameters:
-    APath: Path to .env file (defaults to '.env' in current directory)
-  
-  Returns:
-    True if file was loaded successfully
-    False if file doesn't exist (no exception thrown)
-  
-  Note: If Override option is False and a key already exists in system
-  environment, the value from .env file is ignored for that key.
-*)
 function TDotEnv.Load(const APath: string): Boolean;
 var
-  Lines: TStringList;
-  FullPath: string;
+  Path: string;
 begin
-  Result := False;
-
-  // Default to '.env' if no path specified
-  if APath = '' then
-    FullPath := '.env'
+  Path := IfThen(APath = '', '.env', APath);
+  Result := FileExists(Path);
+  if Result then
+    LoadFile(Path, False)
   else
-    FullPath := APath;
-
-  // Check if file exists - return False if not (no exception)
-  if not FileExists(FullPath) then
-  begin
-    if FOptions.Verbose then
-      WriteLn('DotEnv: File not found: ', FullPath);
-    Exit;
-  end;
-
-  Lines := TStringList.Create;
-  try
-    Lines.LoadFromFile(FullPath);
-    ParseLines(Lines, True);
-
-    // Track which files have been loaded successfully
-    SetLength(FLoadedFiles, Length(FLoadedFiles) + 1);
-    FLoadedFiles[High(FLoadedFiles)] := FullPath;
-
-    FLoaded := True;
-    Result := True;
-  finally
-    Lines.Free;
-  end;
+    Log('File not found: ' + Path);
 end;
 
 function TDotEnv.LoadRequired(const APath: string): Boolean;
 var
   FullPath: string;
 begin
-  if APath = '' then
-    FullPath := ExpandFileName('.env')
-  else
-    FullPath := ExpandFileName(APath);
-
+  FullPath := ExpandFileName(IfThen(APath = '', '.env', APath));
   if not FileExists(FullPath) then
     raise EDotEnvFileNotFound.CreateFmt(
       'Required dotenv file not found: "%s"', [FullPath]);
-
-  ValidateFileSyntax(FullPath);
-  Result := Load(FullPath);
-  if not Result then
-    raise EDotEnvException.CreateFmt('Unable to load dotenv file: "%s"',
-      [FullPath]);
+  LoadFile(FullPath, True);
+  Result := True;
 end;
 
-(*
-  LoadFromStream - Loads environment variables from a TStream
-  -------------------------------------------------------------------------
-  Useful for loading from resources, network responses, or memory streams.
-  Internally converts stream to string and delegates to LoadFromString.
-*)
 function TDotEnv.LoadFromStream(AStream: TStream): Boolean;
 var
   Lines: TStringList;
-  Content: string;
 begin
-  // Read stream content using TStringList
   Lines := TStringList.Create;
   try
     Lines.LoadFromStream(AStream);
-    Content := Lines.Text;
+    ParseLines(Lines, SOURCE_MEMORY, False);
+    Result := True;
   finally
     Lines.Free;
   end;
-  
-  // Delegate to LoadFromString for actual parsing
-  Result := LoadFromString(Content);
 end;
 
-(*
-  LoadFromString - Loads environment variables from a string
-  -------------------------------------------------------------------------
-  Perfect for testing or loading configuration from non-file sources.
-  The string should be formatted like a .env file with one KEY=value per line.
-  
-  Example:
-    Env.LoadFromString('KEY1=value1' + LineEnding + 'KEY2=value2');
-*)
 function TDotEnv.LoadFromString(const AContent: string): Boolean;
 var
   Lines: TStringList;
 begin
   Lines := TStringList.Create;
   try
-    Lines.Text := AContent;
-    // In-memory sources always store values (Override is not applied).
-    ParseLines(Lines, False);
-    FLoaded := True;
+    Lines.Text := WithoutBOM(AContent);
+    ParseLines(Lines, SOURCE_MEMORY, False);
     Result := True;
   finally
     Lines.Free;
   end;
 end;
 
-(*
-  LoadMultiple - Loads multiple .env files in sequence
-  -------------------------------------------------------------------------
-  Files are loaded in order, with later files overriding values from
-  earlier files. This is the standard pattern for environment-specific
-  configuration:
-
-  Example:
-    Env.LoadMultiple(['.env', '.env.local', '.env.development']);
-       .env has base config, .env.local overrides for this machine,
-       .env.development overrides for dev environment
-
-  Returns True if at least one file was loaded successfully.
-*)
 function TDotEnv.LoadMultiple(const APaths: array of string): Boolean;
 var
-  I: Integer;
-  AnyLoaded: Boolean;
+  Path: string;
 begin
-  AnyLoaded := False;
-  for I := Low(APaths) to High(APaths) do
-  begin
-    if Load(APaths[I]) then
-      AnyLoaded := True;
-  end;
-  Result := AnyLoaded;
+  Result := False;
+  for Path in APaths do
+    if Load(Path) then
+      Result := True;
 end;
 
-(*
-  LoadForEnvironment - Automatically loads environment-specific files
-  -------------------------------------------------------------------------
-  This is a convenience method that implements the standard pattern of
-  loading base config from .env, then environment-specific overrides from
-  .env.{environment}.
-
-  Environment detection priority:
-  1. Use AEnvironment parameter if provided
-  2. Check APP_ENV system environment variable
-  3. Check NODE_ENV system environment variable
-  4. If none found, only load .env
-
-  Example:
-    Env.LoadForEnvironment('production');  // Loads .env + .env.production
-    Env.LoadForEnvironment();              // Auto-detects environment
-*)
 function TDotEnv.LoadForEnvironment(const AEnvironment: string): Boolean;
 var
   Environment: string;
-  EnvFile: string;
 begin
-  Result := False;
+  Environment := AEnvironment;
+  if Environment = '' then
+    Environment := OSValue('APP_ENV');
+  if Environment = '' then
+    Environment := OSValue('NODE_ENV');
 
-  // Determine which environment to use
-  if AEnvironment <> '' then
-    Environment := AEnvironment
-  else
-  begin
-    // Try to auto-detect from system environment variables
-    Environment := SysUtils.GetEnvironmentVariable('APP_ENV');
-    if Environment = '' then
-      Environment := SysUtils.GetEnvironmentVariable('NODE_ENV');
-  end;
+  if Environment = '' then
+    Exit(Load('.env'));
 
-  // Always load base .env file first
-  if Load('.env') then
-    Result := True;
-
-  // Load environment-specific file if environment is specified
-  if Environment <> '' then
-  begin
-    EnvFile := '.env.' + Environment;
-    if Load(EnvFile) then
-      Result := True;
-
-    if FOptions.Verbose then
-      WriteLn('DotEnv: Loaded for environment: ', Environment);
-  end;
+  Log('Environment: ' + Environment);
+  Result := LoadMultiple(['.env', '.env.' + Environment]);
 end;
 
-(* =========================================================================
-   GETTER METHODS
-   -------------------------------------------------------------------------
-   These methods retrieve values with various type conversions.
-   Each has a standard version (returns default if missing/invalid)
-   and a Required version (raises exception if missing/invalid).
-   ========================================================================= *)
+(* ---------------------------------------------------------------------------
+   TDotEnv - reading
+   --------------------------------------------------------------------------- *)
 
 function TDotEnv.Get(const AKey: string; const ADefault: string): string;
-var
-  Idx: Integer;
 begin
-  // First check our loaded values
-  Idx := FValues.Find(AKey);
-  if Idx >= 0 then
-    Result := FValues.GetPair(Idx).Value
+  if FValues.Find(AKey) >= 0 then
+    Result := FValues.Get(AKey)
   else
-  begin
-    // Not found locally - check system environment as fallback
-    Result := SysUtils.GetEnvironmentVariable(AKey);
-    if Result = '' then
-      Result := ADefault;  // Use provided default as last resort
-  end;
+    Result := GetFromEnv(AKey, ADefault);
 end;
 
 function TDotEnv.GetRequired(const AKey: string): string;
 begin
-  Result := Get(AKey, '');
+  Result := Get(AKey);
   if Result = '' then
-    // Key not found anywhere - raise exception with helpful message
-    raise EDotEnvMissingKey.CreateFmt('Required environment variable not found: %s', [AKey]);
-end;
-
-(*
-  GetOrPrompt - Get value or prompt user if missing
-  -------------------------------------------------------------------------
-  This method is useful for interactive setup scripts or first-run
-  configuration. If the key already exists, it returns the value.
-  If the key is missing, it prompts the user to enter a value.
-
-  The entered value is stored in memory but NOT automatically saved
-  to a file. Use Save() if you want to persist the value.
-
-  Example:
-    DbUrl := Env.GetOrPrompt('DATABASE_URL',
-                             'Enter database URL',
-                             'postgres://localhost/mydb');
-*)
-function TDotEnv.GetOrPrompt(const AKey, APrompt: string; const ADefault: string): string;
-var
-  UserInput: string;
-begin
-  // Check if key already exists
-  Result := Get(AKey, '');
-  if Result <> '' then
-    Exit;  // Key exists, return its value
-
-  // Key missing - prompt user
-  Write(APrompt);
-  if ADefault <> '' then
-    Write(' [', ADefault, ']');
-  Write(': ');
-  ReadLn(UserInput);
-
-  // Use default if user just pressed Enter
-  UserInput := Trim(UserInput);
-  if UserInput = '' then
-    UserInput := ADefault;
-
-  // Store the value
-  SetToEnv(AKey, UserInput);
-  Result := UserInput;
+    raise EDotEnvMissingKey.CreateFmt(
+      'Required environment variable is missing or empty: %s', [AKey]);
 end;
 
 function TDotEnv.GetInt(const AKey: string; const ADefault: Integer): Integer;
-var
-  S: string;
 begin
-  S := Get(AKey, '');
-  if S = '' then
-    Result := ADefault
-  else
-  begin
-    // Try to convert to integer, use default if conversion fails
-    if not TryStrToInt(S, Result) then
-      Result := ADefault;
-  end;
+  if not TryStrToInt(Get(AKey), Result) then
+    Result := ADefault;
 end;
 
 function TDotEnv.GetIntRequired(const AKey: string): Integer;
 var
-  S: string;
+  Text: string;
 begin
-  S := GetRequired(AKey);  // This throws if key missing
-  if not TryStrToInt(S, Result) then
-    // Key exists but value isn't a valid integer
-    raise EDotEnvParseError.CreateFmt('Cannot convert %s to integer: %s', [AKey, S]);
+  Text := GetRequired(AKey);
+  if not TryStrToInt(Text, Result) then
+    raise ConversionError(AKey, 'integer', Text);
 end;
 
 function TDotEnv.GetBool(const AKey: string; const ADefault: Boolean): Boolean;
 var
-  S: string;
+  Text: string;
 begin
-  // Get value and normalize to lowercase for comparison
-  S := LowerCase(Trim(Get(AKey, '')));
-  if S = '' then
+  Text := Trim(Get(AKey));
+  if Text = '' then
     Result := ADefault
   else
-    // Recognize common truthy values - everything else is false
-    Result := (S = 'true') or (S = '1') or (S = 'yes') or (S = 'on');
+    TryParseEnvBool(Text, Result);  // Sets False for unrecognised values
 end;
 
 function TDotEnv.GetBoolRequired(const AKey: string): Boolean;
 var
-  S: string;
+  Text: string;
 begin
-  S := LowerCase(Trim(GetRequired(AKey)));
-  if not ((S = 'true') or (S = '1') or (S = 'yes') or (S = 'on') or
-          (S = 'false') or (S = '0') or (S = 'no') or (S = 'off')) then
-    raise EDotEnvParseError.CreateFmt('Cannot convert %s to boolean: %s',
-      [AKey, S]);
-  Result := (S = 'true') or (S = '1') or (S = 'yes') or (S = 'on');
+  Text := GetRequired(AKey);
+  if not TryParseEnvBool(Text, Result) then
+    raise ConversionError(AKey, 'boolean', Text);
 end;
 
 function TDotEnv.GetFloat(const AKey: string; const ADefault: Double): Double;
-var
-  S: string;
 begin
-  S := Get(AKey, '');
-  if S = '' then
-    Result := ADefault
-  else
-  begin
-    // Accepts "." on every locale, then the locale decimal separator
-    if not TryParseEnvFloat(S, Result) then
-      Result := ADefault;
-  end;
+  if not TryParseEnvFloat(Get(AKey), Result) then
+    Result := ADefault;
 end;
 
 function TDotEnv.GetFloatRequired(const AKey: string): Double;
 var
-  S: string;
+  Text: string;
 begin
-  S := GetRequired(AKey);
-  if not TryParseEnvFloat(S, Result) then
-    raise EDotEnvParseError.CreateFmt('Cannot convert %s to float: %s', [AKey, S]);
+  Text := GetRequired(AKey);
+  if not TryParseEnvFloat(Text, Result) then
+    raise ConversionError(AKey, 'float', Text);
 end;
 
-(*
-  GetArray - Splits a value into an array by separator
-  -------------------------------------------------------------------------
-  Useful for comma-separated lists like:
-    ALLOWED_HOSTS=localhost,127.0.0.1,example.com
-    FEATURES=auth,logging,cache
-  
-  Each element is trimmed of whitespace.
-  Returns empty array if key not found.
-*)
-function TDotEnv.GetArray(const AKey: string; const ASeparator: string): TStringDynArray;
+function TDotEnv.GetArray(const AKey: string;
+  const ASeparator: string): TStringDynArray;
 var
-  S: string;
+  Text: string;
   Parts: TStringList;
   I: Integer;
 begin
   Result := nil;
-  S := Get(AKey, '');
-  if S = '' then
-  begin
-    SetLength(Result, 0);
+  Text := Get(AKey);
+  if Text = '' then
     Exit;
-  end;
 
-  // No separator: return the whole value instead of indexing an empty string
   if ASeparator = '' then
   begin
-    SetLength(Result, 1);
-    Result[0] := Trim(S);
+    AddTo(Result, Trim(Text));
     Exit;
   end;
 
-  // Use TStringList's built-in delimiter parsing
   Parts := TStringList.Create;
   try
-    Parts.Delimiter := ASeparator[1];    // Only uses first char of separator
-    Parts.StrictDelimiter := True;       // Don't treat spaces as delimiters
-    Parts.DelimitedText := S;
-    
-    // Copy to result array, trimming each element
-    SetLength(Result, Parts.Count);
+    Parts.Delimiter := ASeparator[1];
+    Parts.StrictDelimiter := True;  // Spaces do not split
+    Parts.DelimitedText := Text;
     for I := 0 to Parts.Count - 1 do
-      Result[I] := Trim(Parts[I]);
+      AddTo(Result, Trim(Parts[I]));
   finally
     Parts.Free;
   end;
 end;
 
-(* =========================================================================
-   UTILITY METHODS
-   ========================================================================= *)
+function TDotEnv.GetOrPrompt(const AKey, APrompt: string;
+  const ADefault: string): string;
+begin
+  Result := Get(AKey);
+  if Result <> '' then
+    Exit;
+
+  Write(APrompt);
+  if ADefault <> '' then
+    Write(' [', ADefault, ']');
+  Write(': ');
+  ReadLn(Result);
+
+  Result := Trim(Result);
+  if Result = '' then
+    Result := ADefault;
+  SetToEnv(AKey, Result);
+end;
+
+function TDotEnv.GetFromEnv(const AKey: string;
+  const ADefault: string): string;
+begin
+  Result := OSValue(AKey);
+  if Result = '' then
+    Result := ADefault;
+end;
+
+procedure TDotEnv.SetToEnv(const AKey, AValue: string);
+begin
+  FValues.Add(AKey, AValue, SOURCE_RUNTIME);
+end;
+
+(* ---------------------------------------------------------------------------
+   TDotEnv - inspecting
+   --------------------------------------------------------------------------- *)
 
 function TDotEnv.Has(const AKey: string): Boolean;
 begin
-  // Check both loaded values AND system environment
-  Result := (FValues.Find(AKey) >= 0) or 
-            (SysUtils.GetEnvironmentVariable(AKey) <> '');
+  Result := (FValues.Find(AKey) >= 0) or (OSValue(AKey) <> '');
 end;
 
-(*
-  Keys - Returns all loaded key names as an array
-  -------------------------------------------------------------------------
-  Useful for iteration, debugging, or discovering what variables are loaded.
-  Only includes keys from .env files, NOT system environment variables.
-*)
 function TDotEnv.Keys: TStringDynArray;
 var
   I: Integer;
 begin
   Result := nil;
-  SetLength(Result, FValues.Count);
-  for I := 0 to FValues.Count - 1 do
+  SetLength(Result, Count);
+  for I := 0 to High(Result) do
     Result[I] := FValues.GetPair(I).Key;
 end;
 
-(*
-  Values - Returns all loaded values as an array
-  -------------------------------------------------------------------------
-  Parallel to Keys - same index gives corresponding key/value pair.
-*)
 function TDotEnv.Values: TStringDynArray;
 var
   I: Integer;
 begin
   Result := nil;
-  SetLength(Result, FValues.Count);
-  for I := 0 to FValues.Count - 1 do
+  SetLength(Result, Count);
+  for I := 0 to High(Result) do
     Result[I] := FValues.GetPair(I).Value;
 end;
 
-(*
-  AsArray - Returns all key-value pairs as TDotEnvPair array
-  -------------------------------------------------------------------------
-  Provides record-based access to all loaded variables.
-  Useful for serialization or batch operations.
-*)
 function TDotEnv.AsArray: TDotEnvPairArray;
 var
   I: Integer;
 begin
   Result := nil;
-  SetLength(Result, FValues.Count);
-  for I := 0 to FValues.Count - 1 do
+  SetLength(Result, Count);
+  for I := 0 to High(Result) do
     Result[I] := FValues.GetPair(I);
 end;
 
-// Returns the number of loaded environment variables
 function TDotEnv.Count: Integer;
 begin
   Result := FValues.Count;
 end;
 
-(* =========================================================================
-   VALIDATION METHODS - Check for required configuration
-   ========================================================================= *)
-
-(*
-  Validate - Check if all required keys are present
-  -------------------------------------------------------------------------
-  Usage:
-    if not Env.Validate(['DB_HOST', 'DB_NAME', 'SECRET_KEY']) then
-      raise Exception.Create('Missing required configuration!');
-  
-  Returns True only if ALL specified keys have values.
-  Uses Has() internally, so checks both .env and system environment.
-*)
-function TDotEnv.Validate(const ARequiredKeys: array of string): Boolean;
-var
-  I: Integer;
+function TDotEnv.LoadedFiles: TStringDynArray;
 begin
-  Result := True;
-  for I := Low(ARequiredKeys) to High(ARequiredKeys) do
-  begin
-    if not Has(ARequiredKeys[I]) then
-    begin
-      Result := False;
-      Exit;  // Fail fast on first missing key
-    end;
-  end;
+  Result := FLoadedFiles;
 end;
 
-(*
-  GetMissing - Returns array of missing required keys
-  -------------------------------------------------------------------------
-  More informative than Validate - tells you exactly WHAT is missing.
-  
-  Usage:
-    Missing := Env.GetMissing(['DB_HOST', 'DB_NAME', 'API_KEY']);
-    if Length(Missing) > 0 then
-      WriteLn('Missing: ', String.Join(', ', Missing));
-  
-  Returns empty array if all keys are present.
-*)
-function TDotEnv.GetMissing(const ARequiredKeys: array of string): TStringDynArray;
+(* ---------------------------------------------------------------------------
+   TDotEnv - validating
+   --------------------------------------------------------------------------- *)
+
+function TDotEnv.Validate(const ARequiredKeys: array of string): Boolean;
+begin
+  Result := Length(GetMissing(ARequiredKeys)) = 0;
+end;
+
+function TDotEnv.GetMissing(
+  const ARequiredKeys: array of string): TStringDynArray;
 var
-  I, MissingCount: Integer;
-  Temp: TStringDynArray;
+  Key: string;
 begin
   Result := nil;
-  // Pre-allocate maximum possible size
-  Temp := nil;
-  SetLength(Temp, Length(ARequiredKeys));
-  MissingCount := 0;
-  
-  for I := Low(ARequiredKeys) to High(ARequiredKeys) do
-  begin
-    if not Has(ARequiredKeys[I]) then
-    begin
-      Temp[MissingCount] := ARequiredKeys[I];
-      Inc(MissingCount);
-    end;
-  end;
-  
-  // Shrink to actual count of missing keys
-  SetLength(Result, MissingCount);
-  for I := 0 to MissingCount - 1 do
-    Result[I] := Temp[I];
+  for Key in ARequiredKeys do
+    if not Has(Key) then
+      AddTo(Result, Key);
 end;
 
 function TDotEnv.ValidateSchema(const ASchema: array of TDotEnvSchemaItem;
   out AErrors: TStringDynArray): Boolean;
-var
-  I, ErrorCount, ParsedInt: Integer;
-  ParsedFloat: Double;
-  Value, Normalized, ErrorText: string;
-  Valid: Boolean;
-begin
-  AErrors := nil;
-  SetLength(AErrors, Length(ASchema));
-  ErrorCount := 0;
+const
+  EXPECTED: array[TDotEnvValueKind] of string = (
+    'a string', 'an integer', 'true/false, yes/no, on/off or 1/0', 'a number');
 
-  for I := Low(ASchema) to High(ASchema) do
+  function HasKind(const AText: string; AKind: TDotEnvValueKind): Boolean;
+  var
+    AsInt: Integer;
+    AsBool: Boolean;
+    AsFloat: Double;
   begin
-    Value := Get(ASchema[I].Key, '');
-    ErrorText := '';
-    if Value = '' then
-      ErrorText := ASchema[I].Key + ': required value is missing or empty'
+    case AKind of
+      dvkInteger: Result := TryStrToInt(AText, AsInt);
+      dvkBoolean: Result := TryParseEnvBool(AText, AsBool);
+      dvkFloat:   Result := TryParseEnvFloat(AText, AsFloat);
     else
-    begin
-      Valid := True;
-      case ASchema[I].ValueKind of
-        dvkString:
-          Valid := True;
-        dvkInteger:
-          Valid := TryStrToInt(Value, ParsedInt);
-        dvkBoolean:
-          begin
-            Normalized := LowerCase(Trim(Value));
-            Valid := (Normalized = 'true') or (Normalized = 'false') or
-                     (Normalized = '1') or (Normalized = '0') or
-                     (Normalized = 'yes') or (Normalized = 'no') or
-                     (Normalized = 'on') or (Normalized = 'off');
-          end;
-        dvkFloat:
-          Valid := TryParseEnvFloat(Value, ParsedFloat);
-      end;
-
-      if not Valid then
-        case ASchema[I].ValueKind of
-          dvkInteger: ErrorText := ASchema[I].Key + ': expected an integer, got "' + Value + '"';
-          dvkBoolean: ErrorText := ASchema[I].Key + ': expected true/false, yes/no, on/off or 1/0, got "' + Value + '"';
-          dvkFloat: ErrorText := ASchema[I].Key + ': expected a number, got "' + Value + '"';
-        else
-          ErrorText := ASchema[I].Key + ': invalid value';
-        end;
-    end;
-
-    if ErrorText <> '' then
-    begin
-      AErrors[ErrorCount] := ErrorText;
-      Inc(ErrorCount);
+      Result := True;
     end;
   end;
 
-  SetLength(AErrors, ErrorCount);
-  Result := ErrorCount = 0;
+var
+  Item: TDotEnvSchemaItem;
+  Text: string;
+begin
+  AErrors := nil;
+  for Item in ASchema do
+  begin
+    Text := Get(Item.Key);
+    if Text = '' then
+      AddTo(AErrors, Item.Key + ': required value is missing or empty')
+    else if not HasKind(Text, Item.ValueKind) then
+      AddTo(AErrors, Format('%s: expected %s, got "%s"',
+        [Item.Key, EXPECTED[Item.ValueKind], RedactValue(Item.Key, Text)]));
+  end;
+  Result := Length(AErrors) = 0;
 end;
 
 procedure TDotEnv.ValidateSchemaRequired(
   const ASchema: array of TDotEnvSchemaItem);
 var
-  Errors: TStringDynArray;
-  I: Integer;
-  MessageText: string;
+  Problems: TStringDynArray;
+  Problem, Text: string;
 begin
-  if ValidateSchema(ASchema, Errors) then
+  if ValidateSchema(ASchema, Problems) then
     Exit;
-
-  MessageText := 'Invalid environment configuration:';
-  for I := 0 to High(Errors) do
-    MessageText := MessageText + LineEnding + '  - ' + Errors[I];
-  raise EDotEnvValidationError.Create(MessageText);
+  Text := 'Invalid environment configuration:';
+  for Problem in Problems do
+    Text := Text + LineEnding + '  - ' + Problem;
+  raise EDotEnvValidationError.Create(Text);
 end;
 
-(* =========================================================================
-   ENVIRONMENT MODIFICATION METHODS
-   ========================================================================= *)
+(* ---------------------------------------------------------------------------
+   TDotEnv - writing
+   --------------------------------------------------------------------------- *)
 
-(*
-  SetToEnv - Add or update a value in the loaded environment
-  -------------------------------------------------------------------------
-  Only modifies the in-memory storage, NOT the actual .env file.
-  Useful for runtime configuration or overriding loaded values.
-*)
-procedure TDotEnv.SetToEnv(const AKey, AValue: string);
-begin
-  FValues.Add(AKey, AValue);
-end;
-
-(*
-  GetFromEnv - Read directly from system environment variables
-  -------------------------------------------------------------------------
-  Bypasses loaded .env values, reads only from OS environment.
-  Useful when you need to distinguish between .env and system variables.
-*)
-function TDotEnv.GetFromEnv(const AKey: string; const ADefault: string): string;
-begin
-  Result := SysUtils.GetEnvironmentVariable(AKey);
-  if Result = '' then
-    Result := ADefault;
-end;
-
-(* =========================================================================
-   FILE OPERATIONS - Save and generate .env files
-   ========================================================================= *)
-
-(*
-  Save - Save all loaded key-value pairs to a .env file
-  -------------------------------------------------------------------------
-  Writes all loaded environment variables with quoted, escaped values, then
-  atomically replaces the destination using a same-directory temporary file.
-  Values can be loaded again without losing supported characters.
-
-  Example:
-    Env.SetToEnv('DATABASE_URL', 'postgres://localhost/mydb');
-    Env.SetToEnv('PORT', '3000');
-    Env.Save('.env');
-*)
 function TDotEnv.Save(const APath: string): Boolean;
 var
   Lines: TStringList;
-  I: Integer;
   Pair: TDotEnvPair;
-  FullPath, TempPath: string;
 begin
   Result := False;
-  FullPath := ExpandFileName(APath);
-  TempPath := FullPath + '.tmp';
   Lines := TStringList.Create;
   try
-    // Quote every value so whitespace, comments, control characters and
-    // interpolation-like text survive a subsequent Load unchanged.
-    for I := 0 to FValues.Count - 1 do
-    begin
-      Pair := FValues.GetPair(I);
-      Lines.Add(Pair.Key + '=' + SerializeEnvValue(Pair.Value));
-    end;
-
+    for Pair in AsArray do
+      Lines.Add(Pair.Key + '=' + QuoteValue(Pair.Value));
     try
-      if FileExists(TempPath) and not SysUtils.DeleteFile(TempPath) then
-        raise EDotEnvException.CreateFmt(
-          'Unable to remove stale temporary file "%s"', [TempPath]);
-
-      // The temporary file is deliberately created next to the destination,
-      // allowing the final rename/replace operation to be atomic.
-      Lines.SaveToFile(TempPath);
-      if not ReplaceFileFromTemp(TempPath, FullPath) then
-        raise EDotEnvException.CreateFmt(
-          'Unable to replace "%s" with temporary file "%s"',
-          [FullPath, TempPath]);
+      SaveAtomically(Lines, APath);
       Result := True;
-
-      if FOptions.Verbose then
-        WriteLn('DotEnv: Saved ', FValues.Count, ' variables to ', FullPath);
+      Log(Format('Saved %s to %s', [Plural(Count, 'variable'), APath]));
     except
       on E: Exception do
-      begin
-        if FileExists(TempPath) then
-          SysUtils.DeleteFile(TempPath);
-        if FOptions.Verbose then
-          WriteLn('DotEnv: Error saving to ', FullPath, ': ', E.Message);
-        Result := False;
-      end;
+        Log(Format('Error saving to %s: %s', [APath, E.Message]));
     end;
   finally
     Lines.Free;
   end;
 end;
 
-(*
-  GenerateExample - Create a .env.example file from a source .env file
-  -------------------------------------------------------------------------
-  Reads a .env file and creates an example file with the same keys but
-  empty values. This is useful for:
-  - Version control (commit .env.example, not .env)
-  - Documentation (shows what config is needed)
-  - Team onboarding (developers copy .env.example to .env)
-
-  The generated file preserves:
-  - All key names
-  - Comments (lines starting with #)
-  - Empty lines
-  - Structure/organization
-
-  Values are replaced with empty strings.
-
-  Example:
-    Input (.env):
-      # Database config
-      DATABASE_URL=postgres://localhost/mydb
-      PORT=3000
-
-    Output (.env.example):
-      # Database config
-      DATABASE_URL=
-      PORT=
-*)
-function TDotEnv.GenerateExample(const ASourcePath: string; const ADestPath: string): Boolean;
+function TDotEnv.GenerateExample(const ASourcePath: string;
+  const ADestPath: string): Boolean;
 var
-  SourceLines, DestLines: TStringList;
-  I, EqPos: Integer;
-  Line, TrimmedLine, Key: string;
+  Source, Dest: TStringList;
+  Entry: TRawEntry;
+  I: Integer;
 begin
   Result := False;
-
-  // Check if source file exists
   if not FileExists(ASourcePath) then
   begin
-    if FOptions.Verbose then
-      WriteLn('DotEnv: Source file not found: ', ASourcePath);
+    Log('Source file not found: ' + ASourcePath);
     Exit;
   end;
 
-  SourceLines := TStringList.Create;
-  DestLines := TStringList.Create;
+  Source := TStringList.Create;
+  Dest := TStringList.Create;
   try
-    SourceLines.LoadFromFile(ASourcePath);
-
-    // Process each line
-    for I := 0 to SourceLines.Count - 1 do
-    begin
-      Line := SourceLines[I];
-      TrimmedLine := Trim(Line);
-
-      // Preserve empty lines and comments
-      if (TrimmedLine = '') or (TrimmedLine[1] = '#') then
+    Source.LoadFromFile(ASourcePath);
+    I := 0;
+    while I < Source.Count do
+      if IsBlankOrComment(Source[I]) then
       begin
-        DestLines.Add(Line);
-        Continue;
-      end;
-
-      // Handle 'export' prefix
-      if AnsiStartsStr('export ', TrimmedLine) then
-        TrimmedLine := Trim(Copy(TrimmedLine, 8, Length(TrimmedLine)));
-
-      // Find the = sign
-      EqPos := Pos('=', TrimmedLine);
-      if EqPos > 0 then
-      begin
-        // Extract key and write with empty value
-        Key := Trim(Copy(TrimmedLine, 1, EqPos - 1));
-        if Key <> '' then
-          DestLines.Add(Key + '=')
-        else
-          DestLines.Add(Line);  // Invalid line, preserve as-is
+        Dest.Add(Source[I]);
+        Inc(I);
       end
       else
-        DestLines.Add(Line);  // No = sign, preserve as-is
-    end;
+      begin
+        // ReadEntry consumes multi-line values. Lines that are not valid
+        // entries are dropped: they may be stray fragments of a secret.
+        ReadEntry(Source, I, Entry);
+        if IsValidEnvKey(Entry.Key) then
+          Dest.Add(Entry.Key + '=');
+      end;
 
-    // Save to destination file
     try
-      DestLines.SaveToFile(ADestPath);
+      SaveAtomically(Dest, ADestPath);
       Result := True;
-
-      if FOptions.Verbose then
-        WriteLn('DotEnv: Generated example file: ', ADestPath);
+      Log('Generated example file: ' + ADestPath);
     except
       on E: Exception do
-      begin
-        if FOptions.Verbose then
-          WriteLn('DotEnv: Error saving example file: ', E.Message);
-        Result := False;
-      end;
+        Log(Format('Error saving to %s: %s', [ADestPath, E.Message]));
     end;
   finally
-    SourceLines.Free;
-    DestLines.Free;
+    Dest.Free;
+    Source.Free;
   end;
 end;
 
-(*
-  ToString - Serialize all loaded values back to .env format
-  -------------------------------------------------------------------------
-  Returns a string like:
-    KEY1=value1
-    KEY2=value2
-  
-  Useful for inspecting values in trusted contexts. This output can contain
-  secrets and must not be logged; use ToRedactedString for diagnostics.
-  Note: Does not include system environment variables.
-*)
+(* ---------------------------------------------------------------------------
+   TDotEnv - displaying
+   --------------------------------------------------------------------------- *)
+
 function TDotEnv.ToString: string;
 var
-  I: Integer;
   Pair: TDotEnvPair;
 begin
   Result := '';
-  for I := 0 to FValues.Count - 1 do
-  begin
-    Pair := FValues.GetPair(I);
-    if Result <> '' then
-      Result := Result + LineEnding;  // Platform-independent line ending
-    Result := Result + Pair.Key + '=' + Pair.Value;
-  end;
+  for Pair in AsArray do
+    Result := Result + IfThen(Result = '', '', LineEnding) +
+      Pair.Key + '=' + Pair.Value;
 end;
 
 function TDotEnv.ToRedactedString: string;
 var
-  I: Integer;
   Pair: TDotEnvPair;
-  DisplayValue: string;
 begin
   Result := '';
-  for I := 0 to FValues.Count - 1 do
+  for Pair in AsArray do
+    Result := Result + IfThen(Result = '', '', LineEnding) +
+      Pair.Key + '=' + RedactValue(Pair.Key, Pair.Value);
+end;
+
+function TDotEnv.ToReport: string;
+var
+  Rows: TDotEnvPairArray;
+  KeyWidth, ValueWidth, SourceWidth: Integer;
+
+  procedure AddRow(const AKey, AValue, ASource: string);
   begin
-    Pair := FValues.GetPair(I);
-    if IsSensitiveEnvKey(Pair.Key) then
-      DisplayValue := '[REDACTED]'
-    else
-      DisplayValue := Pair.Value;
-    if Result <> '' then
-      Result := Result + LineEnding;
-    Result := Result + Pair.Key + '=' + DisplayValue;
+    SetLength(Rows, Length(Rows) + 1);
+    Rows[High(Rows)].Key := AKey;
+    Rows[High(Rows)].Value := AValue;
+    Rows[High(Rows)].Source := ASource;
+    KeyWidth := Max(KeyWidth, DisplayWidth(AKey));
+    ValueWidth := Max(ValueWidth, DisplayWidth(AValue));
+    SourceWidth := Max(SourceWidth, DisplayWidth(ASource));
   end;
-end;
 
-(*
-  LoadedFiles - Returns list of all .env files that were loaded
-  -------------------------------------------------------------------------
-  Useful for debugging to see which files contributed to current config.
-  Files are listed in the order they were loaded.
-*)
-function TDotEnv.LoadedFiles: TStringDynArray;
+  function Line(const AKey, AValue, ASource: string): string;
+  begin
+    Result := PadRight(AKey, KeyWidth) + '  ' +
+              PadRight(AValue, ValueWidth) + '  ' + ASource + LineEnding;
+  end;
+
+var
+  Shown: TDotEnvValues;
+  Pair: TDotEnvPair;
+  Key: string;
 begin
-  Result := FLoadedFiles;
+  Rows := nil;
+  KeyWidth := Length('KEY');
+  ValueWidth := Length('VALUE');
+  SourceWidth := Length('SOURCE');
+
+  for Pair in AsArray do
+    AddRow(Pair.Key, ReportValue(Pair.Key, Pair.Value), Pair.Source);
+
+  // Shown avoids listing a key twice: several files may define it, or it may
+  // have been set at runtime since.
+  Shown := FValues;
+  for Key in FShadowedKeys do
+    if Shown.Find(Key) < 0 then
+    begin
+      Shown.Add(Key, '');
+      AddRow(Key, ReportValue(Key, OSValue(Key)), SOURCE_OS);
+    end;
+
+  Result := Line('KEY', 'VALUE', 'SOURCE') +
+    Line(StringOfChar('-', KeyWidth), StringOfChar('-', ValueWidth),
+      StringOfChar('-', SourceWidth));
+  for Pair in Rows do
+    Result := Result + Line(Pair.Key, Pair.Value, Pair.Source);
+  Result := Result + LineEnding + Plural(Length(Rows), 'variable') + ', ' +
+    Plural(Length(FLoadedFiles), 'file') + ' loaded';
 end;
 
-(* =========================================================================
-   GLOBAL HELPER FUNCTIONS - Convenience API for simple use cases
-   =========================================================================
-   These functions provide a simpler API when you don't need multiple
-   TDotEnv instances. They use a shared global instance that is created
-   on first use and persists for the lifetime of the program.
-   
-   Typical usage:
-     DotEnvLoad('.env');                     // Load at startup
-     Value := DotEnvGet('DATABASE_URL', ''); // Use anywhere in code
-     DotEnvSet('RUNTIME_FLAG', 'true');      // Modify at runtime
-   ========================================================================= *)
+(* ---------------------------------------------------------------------------
+   Global helpers
+   --------------------------------------------------------------------------- *)
 
-(*
-  DotEnvLoad - Load a .env file into the global instance
-  -------------------------------------------------------------------------
-  Creates the global instance if needed, then loads the specified file.
-  Returns the global TDotEnv instance for method chaining.
-  
-  If you need to load multiple files:
-    DotEnvLoad('.env').Load('.env.local');
-*)
+procedure EnsureGlobalDotEnv;
+begin
+  if GlobalDotEnvReady then
+    Exit;
+  GlobalDotEnv := TDotEnv.Create;
+  GlobalDotEnvReady := True;
+end;
+
 function DotEnvLoad(const APath: string): TDotEnv;
 begin
-  if not GlobalDotEnvInitialized then
-  begin
-    GlobalDotEnv := TDotEnv.Create;
-    GlobalDotEnvInitialized := True;
-  end;
+  EnsureGlobalDotEnv;
   GlobalDotEnv.Load(APath);
   Result := GlobalDotEnv;
 end;
 
-(*
-  DotEnvGet - Get a value from the global instance
-  -------------------------------------------------------------------------
-  Auto-loads '.env' if no file has been loaded yet.
-  This allows you to call DotEnvGet() without explicit DotEnvLoad().
-*)
 function DotEnvGet(const AKey: string; const ADefault: string): string;
 begin
-  if not GlobalDotEnvInitialized then
-  begin
-    GlobalDotEnv := TDotEnv.Create;
-    GlobalDotEnv.Load;  // Auto-load default '.env' file
-    GlobalDotEnvInitialized := True;
-  end;
+  if not GlobalDotEnvReady then
+    DotEnvLoad;
   Result := GlobalDotEnv.Get(AKey, ADefault);
 end;
 
-(*
-  DotEnvSet - Set a value in the global instance
-  -------------------------------------------------------------------------
-  Creates the global instance if needed (but doesn't auto-load any file).
-  Useful for setting runtime configuration or test values.
-*)
 procedure DotEnvSet(const AKey, AValue: string);
 begin
-  if not GlobalDotEnvInitialized then
-  begin
-    GlobalDotEnv := TDotEnv.Create;
-    GlobalDotEnvInitialized := True;
-  end;
+  EnsureGlobalDotEnv;
   GlobalDotEnv.SetToEnv(AKey, AValue);
 end;
 
